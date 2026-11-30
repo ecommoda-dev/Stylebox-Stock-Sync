@@ -1,5 +1,5 @@
 // EcomModa — Stylebox Stock Sync · اختبارات مسار الويبهوك
-// skills: worker-builder v4.2.0 · woocommerce-sync-helper v2.2.0 · shopify-webhook-helper v1.0.0 — 21-11-2026
+// skills: worker-builder v4.2.0 · woocommerce-sync-helper v2.2.0 · shopify-webhook-helper v1.0.0 — 30-11-2026 (v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة)
 //
 // التشغيل:  node test.mjs        (بلا أي تنصيب — مفيش dependencies خالص)
 //
@@ -55,10 +55,14 @@ process.on('exit', () => rmSync(tmp, { recursive: true, force: true }));
 function makeDB() {
   const logs = [];
   const state = new Map(); // inventory_item_id -> { last_triggered_at }
+  const retry = new Map(); // inventory_item_id -> صف wp_stock_sync_retry (v3.3.0)
+  const hooks = { failRetryInsert: false };
 
   return {
     logs,
     state,
+    retry,
+    hooks,
     prepare(sql) {
       let binds = [];
       const api = {
@@ -90,17 +94,50 @@ function makeDB() {
             }
             return { meta: { changes: 0 } };
           }
+          if (/CREATE TABLE IF NOT EXISTS wp_stock_sync_retry/.test(sql)) return { meta: { changes: 0 } };
+          if (/INSERT INTO wp_stock_sync_retry/.test(sql)) {
+            if (hooks.failRetryInsert) throw new Error('D1 retry insert failed (مقصود)');
+            const [id, variation_id, variant_id, sku, quantity, triggered_at, claimed, first_queued_at, last_error, source, updated_at] = binds;
+            const cur = retry.get(id);
+            // نفس شرط الـ SQL: excluded.triggered_at >= الحالي
+            if (cur && !(triggered_at >= cur.triggered_at)) return { meta: { changes: 0 } };
+            retry.set(id, { inventory_item_id: id, variation_id, variant_id, sku, quantity, triggered_at, claimed, attempts: 0, first_queued_at, last_error, source, updated_at });
+            return { meta: { changes: 1 } };
+          }
+          if (/UPDATE wp_stock_sync_retry/.test(sql)) {
+            const [last_error, updated_at, id, trig] = binds;
+            const cur = retry.get(id);
+            if (cur && cur.triggered_at === trig) { cur.attempts += 1; cur.last_error = last_error; cur.updated_at = updated_at; return { meta: { changes: 1 } }; }
+            return { meta: { changes: 0 } };
+          }
+          if (/DELETE FROM wp_stock_sync_retry/.test(sql)) {
+            const [id, trig] = binds;
+            const cur = retry.get(id);
+            if (cur && cur.triggered_at === trig) { retry.delete(id); return { meta: { changes: 1 } }; }
+            return { meta: { changes: 0 } };
+          }
           return { meta: { changes: 0 } };
         },
 
         async first() {
+          if (/FROM wp_stock_sync_retry WHERE inventory_item_id/.test(sql)) return retry.get(binds[0]) || null;
+          if (/COUNT\(\*\) AS n, MIN\(first_queued_at\)/.test(sql)) {
+            const rows = [...retry.values()];
+            return { n: rows.length, oldest: rows.map(r => r.first_queued_at).sort()[0] || null };
+          }
           if (/SELECT last_triggered_at FROM wp_stock_sync_state/.test(sql)) {
             return state.get(binds[0]) || null;
           }
           return null;
         },
 
-        async all() { return { results: [] }; },
+        async all() {
+          if (/SELECT \* FROM wp_stock_sync_retry/.test(sql)) {
+            const rows = [...retry.values()].sort((a, b) => a.first_queued_at.localeCompare(b.first_queued_at)).slice(0, binds[0]);
+            return { results: rows.map(r => ({ ...r })) };
+          }
+          return { results: [] };
+        },
       };
       return api;
     },
@@ -165,11 +202,18 @@ const wpOk = (stock = 100) => new Response(JSON.stringify({
   sku: 'GT1 / White / 43', gtin: '49745809539394', stock_quantity: stock,
 }), { status: 200 });
 
+// السيرفر المزيّف لـ endpoint الدفعات: items فاضية = probe بتاع diag (400)، غير كده كل item بيتكتب (old_quantity=100)
+const batchOk = (body, row = {}) => body.items.length === 0
+  ? new Response(JSON.stringify({ code: 'ec_bad_request' }), { status: 400 })
+  : new Response(JSON.stringify({ success: true, results: body.items.map((it, index) => ({
+      index, variation_id: it.variation_id, status: 'updated', old_quantity: 100, new_quantity: it.quantity, ...row })) }), { status: 200 });
+const legacyForbidden = () => { throw new Error('الـ endpoints القديمة (variation-stock/{id}) ممنوع الويبهوك ينادي عليها بعد v3.3.0'); };
+
 const healthyNet = () => ({
   gql: variantFound,
-  wpGet: () => wpOk(100),
-  wpUpdate: () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
-  wpBatch: () => new Response(JSON.stringify({ code: 'ec_bad_request' }), { status: 400 }),   // probe بتاع diag
+  wpGet: legacyForbidden,
+  wpUpdate: legacyForbidden,
+  wpBatch: (body) => batchOk(body),
 });
 
 let pending = [];
@@ -219,7 +263,10 @@ suite('١. المسار السليم — موقّع بـ CLIENT_SECRET (النظ
   check('بيسجّل synced', r.logs[0]?.type === 'synced', JSON.stringify(r.logs));
   check('بيسجّل signedWith=CLIENT_SECRET', r.logs[0]?.extra?.signedWith === 'CLIENT_SECRET',
         JSON.stringify(r.logs[0]?.extra));
-  check('بيبعت الكمية الصح لووردبريس', net.wpPost?.quantity === 121, JSON.stringify(net.wpPost));
+  check('بيبعت الكمية الصح لووردبريس', net.wpBatchBody?.items?.[0]?.quantity === 121, JSON.stringify(net.wpBatchBody));
+  check('نداء واحد بس لووردبريس (مش GET + POST)', net.wpBatchCalls === 1, String(net.wpBatchCalls));
+  check('الـ triple-check مبعوت للسيرفر (SKU + GTIN)', net.wpBatchBody?.items?.[0]?.expected_sku === 'GT1 / White / 43' && net.wpBatchBody?.items?.[0]?.expected_gtin === '49745809539394', JSON.stringify(net.wpBatchBody));
+  check('origin=webhook في الصف', r.logs[0]?.extra?.origin === 'webhook', JSON.stringify(r.logs[0]?.extra));
   check('delta = 121 - 100', r.logs[0]?.delta === 21, String(r.logs[0]?.delta));
   check('بيسجّل X-Shopify-Event-Id', r.logs[0]?.extra?.eventId === 'ev-1',
         JSON.stringify(r.logs[0]?.extra));
@@ -242,14 +289,14 @@ suite('٣. توقيع مزوّر');
   check('بيسجّل hmac_failed', r.logs[0]?.type === 'hmac_failed', JSON.stringify(r.logs));
   check('اللوج فيه envKeys للتشخيص', Array.isArray(r.logs[0]?.extra?.envKeys),
         JSON.stringify(r.logs[0]?.extra));
-  check('ما نادىش ووردبريس', net.wpPost === undefined, JSON.stringify(net.wpPost));
+  check('ما نادىش ووردبريس', !net.wpBatchCalls, String(net.wpBatchCalls));
 }
 
 suite('٤. الأخطر: available غايبة — ممنوع تصفير الاستوك');
 {
   net = healthyNet();
   const r = await post({ inventory_item_id: INVENTORY_ITEM_ID, location_id: 98849620290, available: null });
-  check('ما نادىش ووردبريس خالص', net.wpPost === undefined, JSON.stringify(net.wpPost));
+  check('ما نادىش ووردبريس خالص', !net.wpBatchCalls, String(net.wpBatchCalls));
   check('بيسجّل empty_payload_bug', r.logs[0]?.type === 'empty_payload_bug', JSON.stringify(r.logs));
 }
 
@@ -257,14 +304,14 @@ suite('٥. available = 0 قيمة شرعية ولازم تتزامن');
 {
   net = healthyNet();
   const r = await post({ ...PAYLOAD, available: 0 });
-  check('بعت quantity = 0', net.wpPost?.quantity === 0, JSON.stringify(net.wpPost));
+  check('بعت quantity = 0', net.wpBatchBody?.items?.[0]?.quantity === 0, JSON.stringify(net.wpBatchBody));
   check('بيسجّل synced', r.logs[0]?.type === 'synced', JSON.stringify(r.logs));
 }
 
 suite('٦. إضافة ووردبريس واقفة (rest_no_route) — مش variation ناقصة');
 {
   net = healthyNet();
-  net.wpGet = () => new Response(JSON.stringify({ code: 'rest_no_route', message: 'No route' }), { status: 404 });
+  net.wpBatch = () => new Response(JSON.stringify({ code: 'rest_no_route', message: 'No route' }), { status: 404 });
   const r = await post(PAYLOAD);
   check('مش متسجّلة غلط كـ wp_variation_not_found',
         r.logs[0]?.type !== 'wp_variation_not_found', `النوع: ${r.logs[0]?.type}`);
@@ -278,7 +325,7 @@ suite('٦. إضافة ووردبريس واقفة (rest_no_route) — مش varia
 suite('٧. variation ناقصة فعلًا لسه بتتقرا زي الأول');
 {
   net = healthyNet();
-  net.wpGet = () => new Response(JSON.stringify({ code: 'woo_variation_missing' }), { status: 404 });
+  net.wpBatch = (body) => batchOk(body, { status: 'not_found' });
   const r = await post(PAYLOAD);
   check('بيسجّل wp_variation_not_found', r.logs[0]?.type === 'wp_variation_not_found',
         JSON.stringify(r.logs[0]));
@@ -289,7 +336,7 @@ suite('٨. موقع مختلف — حارس LOCATION_ID');
   net = healthyNet();
   const r = await post({ ...PAYLOAD, location_id: 111 });
   check('بيسجّل location_skipped', r.logs[0]?.type === 'location_skipped', JSON.stringify(r.logs));
-  check('ما نادىش ووردبريس', net.wpPost === undefined, JSON.stringify(net.wpPost));
+  check('ما نادىش ووردبريس', !net.wpBatchCalls, String(net.wpBatchCalls));
 }
 
 suite('٩. حارس الترتيب — الحدث الأقدم بيتتخطى');
@@ -427,7 +474,6 @@ suite('١٦. مواءمة 18-11-2026 — API 2026-10 · THROTTLED · ترتيب 
     data: { currentAppInstallation: { accessScopes: [{ handle: 'read_inventory' }, { handle: 'read_products' }] } },
     extensions: { cost: { requestedQueryCost: 2, actualQueryCost: 2, throttleStatus: { currentlyAvailable: 998, maximumAvailable: 1000, restoreRate: 50 } } },
   }), { status: 200 });
-  net.wpGet = () => new Response(JSON.stringify({ code: 'ec_not_found' }), { status: 404 });
   const dres = await w.fetch(new Request('https://w/?action=diag', { headers: { Authorization: 'Bearer worker-secret' } }),
     { ...ENV, DB: makeDB() }, ctx);
   const dj = await dres.json();
@@ -566,7 +612,136 @@ suite('١٧. المزامنة الشاملة (bulk_sync_all) — v3.2.0');
   check('diag: فيه فحص endpoint الدفعات وعدّى على 400', dj.checks.some(c => c.label === 'WooCommerce batch endpoint' && c.ok), JSON.stringify(dj.checks.filter(c => /batch/.test(c.label))));
   const cres = await worker.fetch(new Request('https://w/?action=get_config', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx);
   const cj = await cres.json();
-  check('get_config: version=3.2.0 + حجم الصفحة والدفعة', cj.version === '3.2.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20, JSON.stringify(cj));
+  check('get_config: version=3.3.0 + حجم الصفحة والدفعة + طابور الإعادة', cj.version === '3.3.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === 'hourly', JSON.stringify(cj));
+}
+
+suite('١٨. مسار الويبهوك v3.3.0 — نداء واحد + طابور إعادة لـ 429 + Cron');
+{
+  const rl429 = () => new Response('', { status: 429, headers: { 'Retry-After': '60' } });
+  const ID = String(INVENTORY_ITEM_ID);
+  const T1 = '2026-09-10T08:37:07.588456Z';
+  const runCron = async (db) => {
+    ENV.DB = db; pending = [];
+    await worker.scheduled({ cron: '0 * * * *' }, ENV, ctx);
+    await Promise.all(pending);
+  };
+  const queueOne = async (db, payload = PAYLOAD, headers = {}) => {   // بيحط حدث في الطابور عن طريق 429
+    net = healthyNet(); net.wpBatch = () => rl429();
+    return post(payload, { db, headers });
+  };
+
+  // أ) unchanged ⇒ no_stock_change_skipped (result=already) مش synced
+  net = healthyNet(); net.wpBatch = (b) => batchOk(b, { status: 'unchanged', old_quantity: 121 });
+  const ra = await post(PAYLOAD);
+  check('unchanged ⇒ no_stock_change_skipped بـ result=already', ra.logs[0]?.type === 'no_stock_change_skipped' && ra.logs[0]?.extra?.result === 'already', JSON.stringify(ra.logs[0]));
+
+  // ب) 429 بجسم فاضي ⇒ الحدث بيتحفظ في الطابور (مش بيضيع) من غير إعادة محاولة جوّه الاستدعاء
+  const dbB = makeDB();
+  const rb = await queueOne(dbB);
+  check('429 فاضي: بيرد 200 لشوبيفاي', rb.status === 200, String(rb.status));
+  check('429 فاضي: صف واحد rate_limited (warning) + queued=true — مش wp_update_failed ولا unexpected_error',
+    rb.logs.length === 1 && rb.logs[0].type === 'rate_limited' && rb.logs[0].extra.result === 'warning' && rb.logs[0].extra.queued === true, JSON.stringify(rb.logs.map(l => l.type)));
+  check('429 فاضي: نداء واحد بس — مفيش setTimeout/retry جوّه waitUntil', net.wpBatchCalls === 1, String(net.wpBatchCalls));
+  const rowB = dbB.retry.get(ID);
+  check('الحدث اتحفظ بالكمية والـ variation والحجز', rowB?.quantity === 121 && rowB?.variation_id === '1127' && rowB?.claimed === 1 && rowB?.triggered_at === T1, JSON.stringify(rowB));
+  check('الحجز فضل متحجوز (مش اترجّع) — الطابور ماسكه', dbB.state.get(ID)?.last_triggered_at === T1, JSON.stringify([...dbB.state]));
+
+  // ج) 429 بجسم JSON = خطأ عادي مش سقف الاستضافة ⇒ مش بيتحفظ، والحجز بيترجّع
+  net = healthyNet(); net.wpBatch = () => new Response(JSON.stringify({ code: 'rate_limit_plugin' }), { status: 429 });
+  const rc = await post(PAYLOAD);
+  check('429 بجسم JSON ⇒ unexpected_error + مفيش صف طابور + الحجز اترجّع',
+    rc.logs[0]?.type === 'unexpected_error' && rc.db.retry.size === 0 && rc.state.get(ID)?.last_triggered_at === '', JSON.stringify({ t: rc.logs.map(l => l.type), q: rc.db.retry.size }));
+
+  // د) حدث أحدث لنفس الـ variant بيبدّل الأقدم في الطابور (والأقدم بيتسجّل stale)
+  const dbD = makeDB();
+  await queueOne(dbD, PAYLOAD, { 'X-Shopify-Triggered-At': '2026-09-10T10:00:00.000001Z' });
+  await post({ ...PAYLOAD, available: 50 }, { db: dbD, headers: { 'X-Shopify-Event-Id': 'ev-2', 'X-Shopify-Triggered-At': '2026-09-10T10:05:00.000001Z' } });
+  check('صف طابور واحد بالكمية الأحدث (50)', dbD.retry.size === 1 && dbD.retry.get(ID).quantity === 50, JSON.stringify([...dbD.retry.values()]));
+  check('الحدث الأقدم المتبدَّل اتسجّل stale_event_skipped', dbD.logs.some(l => l.type === 'stale_event_skipped'), JSON.stringify(dbD.logs.map(l => l.type)));
+
+  // هـ) الطابور نفسه فشل ⇒ رجوع لفشل واضح + إرجاع الحجز (مفيش صمت)
+  const dbE = makeDB(); dbE.hooks.failRetryInsert = true;
+  const re = await queueOne(dbE);
+  check('فشل الطابور ⇒ wp_update_failed بيذكر الطابور + الحجز اترجّع',
+    re.logs[0]?.type === 'wp_update_failed' && /طابور الإعادة/.test(re.logs[0]?.notes || '') && re.state.get(ID)?.last_triggered_at === '', JSON.stringify(re.logs[0]));
+
+  // و) Cron — تفريغ ناجح: صف synced بـ origin=retry_queue والصف بيتمسح
+  const dbF = makeDB();
+  await queueOne(dbF);
+  net = healthyNet(); net.wpBatchCalls = 0;
+  const beforeF = dbF.logs.length;
+  await runCron(dbF);
+  const newF = dbF.logs.slice(beforeF);
+  check('Cron: نداء واحد بالكمية المحفوظة', net.wpBatchCalls === 1 && net.wpBatchBody.items[0].quantity === 121 && net.wpBatchBody.items[0].variation_id === 1127, JSON.stringify(net.wpBatchBody));
+  check('Cron: صف synced بـ origin=retry_queue ومحاولة ١', newF.length === 1 && newF[0].type === 'synced' && newF[0].extra.origin === 'retry_queue' && newF[0].extra.attempt === 1 && /الطابور/.test(newF[0].notes), JSON.stringify(newF));
+  check('Cron: الصف اتمسح من الطابور', dbF.retry.size === 0);
+
+  // ز) Cron — لسه 429 ⇒ الصف يفضل، attempts+1، ومفيش صف سجل جديد كل ساعة
+  const dbG = makeDB();
+  await queueOne(dbG);
+  net = healthyNet(); net.wpBatch = () => rl429(); net.wpBatchCalls = 0;
+  const beforeG = dbG.logs.length;
+  await runCron(dbG);
+  check('Cron + 429: الصف فضل attempts=1', dbG.retry.get(ID)?.attempts === 1, JSON.stringify(dbG.retry.get(ID)));
+  check('Cron + 429: مفيش صفوف سجل جديدة (مفيش إغراق)', dbG.logs.length === beforeG, JSON.stringify(dbG.logs.slice(beforeG).map(l => l.type)));
+  check('Cron + 429: نداء واحد بس', net.wpBatchCalls === 1, String(net.wpBatchCalls));
+
+  // ح) Cron — حدث أحدث اتعالج بعد الصف ⇒ الصف يتشال ومابيكتبش قيمة قديمة فوق أحدث
+  const dbH = makeDB();
+  await queueOne(dbH);
+  dbH.state.set(ID, { last_triggered_at: '2999-01-01T00:00:00.000Z' });   // حدث أحدث اتعالج بنجاح
+  net = healthyNet(); net.wpBatchCalls = 0;
+  await runCron(dbH);
+  check('Cron + حدث أحدث: stale_event_skipped والصف اتمسح ومفيش كتابة', dbH.logs.at(-1)?.type === 'stale_event_skipped' && dbH.retry.size === 0 && !net.wpBatchCalls, JSON.stringify({ t: dbH.logs.map(l => l.type), calls: net.wpBatchCalls }));
+
+  // ط) Cron — عدّى ٢٤ ساعة ⇒ فشل نهائي واضح من غير نداء
+  const dbI = makeDB();
+  await queueOne(dbI);
+  dbI.retry.get(ID).first_queued_at = new Date(Date.now() - 25 * 3600 * 1000).toISOString();
+  net = healthyNet(); net.wpBatchCalls = 0;
+  await runCron(dbI);
+  check('Cron + ٢٤ ساعة: wp_update_failed نهائي والصف اتمسح ومفيش نداء', dbI.logs.at(-1)?.type === 'wp_update_failed' && /٢٤ ساعة/.test(dbI.logs.at(-1)?.notes || '') && dbI.retry.size === 0 && !net.wpBatchCalls, JSON.stringify(dbI.logs.at(-1)));
+
+  // ط-٢) سقف المحاولات لوحده (الحدث لسه جديد في السن) ⇒ فشل نهائي
+  const dbI2 = makeDB();
+  await queueOne(dbI2);
+  dbI2.retry.get(ID).attempts = 24;
+  net = healthyNet(); net.wpBatchCalls = 0;
+  await runCron(dbI2);
+  check('Cron + ٢٤ محاولة: wp_update_failed نهائي والصف اتمسح ومفيش نداء', dbI2.logs.at(-1)?.type === 'wp_update_failed' && dbI2.retry.size === 0 && !net.wpBatchCalls, JSON.stringify(dbI2.logs.at(-1)));
+
+  // ي) Cron — نتيجة نهائية من السيرفر (sku_mismatch) ⇒ تتسجّل وتتمسح مش بتتعاد للأبد
+  const dbJ = makeDB();
+  await queueOne(dbJ);
+  net = healthyNet(); net.wpBatch = (b) => batchOk(b, { status: 'sku_mismatch', message: 'wc_sku=X' });
+  await runCron(dbJ);
+  check('Cron + sku_mismatch: صف sku_mismatch والصف اتمسح', dbJ.logs.at(-1)?.type === 'sku_mismatch' && dbJ.retry.size === 0, JSON.stringify(dbJ.logs.at(-1)));
+
+  // ك) الطابور فاضي ⇒ صفر نداء وصفر صفوف
+  const dbK = makeDB();
+  net = healthyNet(); net.wpBatchCalls = 0;
+  await runCron(dbK);
+  check('طابور فاضي: صفر نداء لووردبريس وصفر صفوف سجل', !net.wpBatchCalls && dbK.logs.length === 0);
+
+  // ل) ٣ أحداث متأجّلة لـ variants مختلفة ⇒ نداء دفعات واحد بـ ٣ items
+  const dbL = makeDB();
+  for (const [i, id] of [111, 222, 333].entries()) {
+    await queueOne(dbL, { ...PAYLOAD, inventory_item_id: id }, { 'X-Shopify-Event-Id': `ev-L${i}` });
+  }
+  net = healthyNet(); net.wpBatchCalls = 0;
+  await runCron(dbL);
+  check('٣ أحداث ⇒ نداء واحد بـ ٣ items والطابور فاضي', net.wpBatchCalls === 1 && net.wpBatchBody.items.length === 3 && dbL.retry.size === 0, JSON.stringify({ calls: net.wpBatchCalls, n: net.wpBatchBody?.items?.length, left: dbL.retry.size }));
+
+  // م) diag بيعرض الطابور
+  const dbM = makeDB();
+  await queueOne(dbM);
+  net = healthyNet();
+  const dres = await worker.fetch(new Request('https://w/?action=diag', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: dbM }, ctx);
+  const dj = await dres.json();
+  check('diag: D1 retry queue بيعدّ الأحداث المتأجّلة', dj.checks.some(c => c.label === 'D1 retry queue' && /1 حدث/.test(c.detail)), JSON.stringify(dj.checks.filter(c => /retry/.test(c.label))));
+  check('diag: مفيش probe للـ endpoint القديم (الـ Worker مابقاش بيستخدمه)', !dj.checks.some(c => c.label === 'WooCommerce endpoint'));
+
+  check('الـ Worker بيصدّر scheduled (الـ Cron)', typeof worker.scheduled === 'function');
 }
 
 // ══════════════════════════════════════════════════════

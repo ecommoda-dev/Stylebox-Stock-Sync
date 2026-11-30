@@ -105,18 +105,24 @@ body {
 /* ── Settings Modal ─────────────────────────────────────────── */
 .settings-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 600; display: none; align-items: center; justify-content: center; padding: 20px; }
 .settings-overlay.open { display: flex; }
-.settings-modal { background: var(--surface); border-radius: var(--radius); width: 100%; max-width: 430px; box-shadow: 0 20px 60px rgba(0,0,0,.18); animation: modalIn .2s ease; overflow: hidden; }
+.settings-modal { background: var(--surface); border-radius: var(--radius); width: 100%; max-width: 430px; box-shadow: 0 20px 60px rgba(0,0,0,.18); animation: modalIn .2s ease; overflow: hidden;
+  /* 🔴 الهيدر والفوتر ثابتين والجسم هو اللي بيتمرّر — من غير ده نتيجة 🩺 فحص النظام (accessScopes فيها ~١٠٠ صلاحية)
+     كانت بتطوّل النافذة برّه الشاشة وزرار الإغلاق والحفظ بيضيعوا */
+  max-height: calc(100vh - 40px); max-height: calc(100dvh - 40px); display: flex; flex-direction: column; }
 @keyframes modalIn { from { transform: scale(.95); opacity: 0; } to { transform: scale(1); opacity: 1; } }
-.settings-modal-hdr { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--border); font-size: 15px; font-weight: 700; }
+.settings-modal-hdr { flex-shrink: 0; display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--border); font-size: 15px; font-weight: 700; }
 .modal-close-x { background: var(--red-light); border: 1.5px solid var(--red-border); color: var(--red); font-size: 14px; font-weight: 700; line-height: 1; padding: 4px 11px; border-radius: var(--radius-sm); font-family: inherit; cursor: pointer; transition: all .15s; }
 .modal-close-x:hover { background: var(--red); color: var(--on-accent); border-color: var(--red); }
-.settings-modal-body { padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+.settings-modal-body { padding: 20px; display: flex; flex-direction: column; gap: 14px; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .settings-field  { display: flex; flex-direction: column; gap: 5px; }
 .settings-label  { font-size: 10px; font-weight: 700; color: var(--text-secondary); text-transform: uppercase; letter-spacing: .5px; }
 .settings-input  { border: 1.5px solid var(--border-strong); border-radius: var(--radius-sm); padding: 9px 11px; font-family: var(--font-mono); font-size: 12px; color: var(--text-primary); outline: none; width: 100%; direction: ltr; background: var(--surface); transition: border-color .15s; }
 .settings-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(37,99,235,.08); }
 .settings-hint { font-size: 11px; color: var(--text-muted); line-height: 1.7; }
-.settings-modal-ftr { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; gap: 8px; justify-content: flex-end; }
+.settings-modal-ftr { flex-shrink: 0; padding: 12px 18px; border-top: 1px solid var(--border); display: flex; gap: 8px; justify-content: flex-end; }
+.diag-row { overflow-wrap: anywhere; }
+.diag-details summary { cursor: pointer; list-style-position: inside; }
+.diag-long { margin-top: 4px; max-height: 120px; overflow-y: auto; direction: ltr; text-align: left; font-family: var(--font-mono); font-size: 11px; line-height: 1.6; color: var(--text-secondary); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px; overflow-wrap: anywhere; }
 .btn-modal-cancel { padding: 8px 14px; background: transparent; color: var(--text-secondary); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); font-family: inherit; font-size: 12px; cursor: pointer; }
 .btn-modal-cancel:hover { color: var(--text-primary); }
 .btn-modal-save { padding: 8px 18px; background: var(--accent); color: var(--on-accent); border: none; border-radius: var(--radius-sm); font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: background .15s; }
@@ -760,7 +766,17 @@ body {
       <div class="eco-modal-body">
         <div class="cl-version-block">
           <div class="cl-version-row">
-            <span class="cl-ver-badge" id="clLatestVerBadge">v2.2.0</span>
+            <span class="cl-ver-badge" id="clLatestVerBadge">v2.2.1</span>
+            <span class="cl-ver-date">30-11-2026</span>
+          </div>
+          <ul class="cl-items">
+            <li class="cl-item"><span class="cl-tag fix">إصلاح</span><span>نافذة ⚙️ الإعدادات: نتيجة 🩺 فحص النظام كانت بتطوّل النافذة برّه الشاشة (قايمة الصلاحيات ~١٠٠ سطر) وزرار الإغلاق والحفظ بيضيعوا. دلوقتي الجسم بيتمرّر والهيدر والفوتر ثابتين، والتفاصيل الطويلة (الصلاحيات · envKeys) متطوية «اضغط للعرض».</span></li>
+            <li class="cl-item"><span class="cl-tag new">جديد</span><span>الويبهوك (Worker <code>v3.3.0</code>): نداء واحد لووردبريس لكل حدث بدل اتنين، وحدث اتّرفض بـ 429 بيتحفظ في <b>طابور إعادة</b> بدل ما يضيع. الصف في السجل: <code>rate_limited</code> (⏳ مؤجّل) والإعادة بتتسجّل بعدين <code>synced</code> بـ <code>origin=retry_queue</code>. <code>MIN_WORKER_VERSION</code> فضلت <code>3.2.0</code>.</span></li>
+          </ul>
+        </div>
+        <div class="cl-version-block">
+          <div class="cl-version-row">
+            <span class="cl-ver-badge">v2.2.0</span>
             <span class="cl-ver-date">21-11-2026</span>
           </div>
           <ul class="cl-items">
@@ -856,8 +872,9 @@ body {
                   شوبيفاي مش بتضمن ترتيب التسليم.</li>
               <li>Triple-Check قبل أي كتابة: <strong>SKU</strong> يطابق +
                   <strong>GTIN</strong> يطابق الـ Variant ID +
-                  <strong>WordPress Variation Id</strong> موجود.</li>
-              <li>الكتابة على WooCommerce، وتسجيل صف في D1 بالنتيجة — نجحت أو فشلت.</li>
+                  <strong>WordPress Variation Id</strong> موجود — والتحقق بيحصل على سيرفر ووردبريس.</li>
+              <li>الكتابة على WooCommerce <strong>بنداء واحد</strong> (<code>variation-stocks</code>)، وتسجيل صف في D1 بالنتيجة — نجحت · مطابقة أصلًا · اترفضت · فشلت.</li>
+              <li>لو ووردبريس رفض بـ <code>429</code> (سقف الاستضافة): الحدث <strong>بيتحفظ في طابور إعادة</strong> (صف ⏳ مؤجّل) وبيتبعت تلقائيًا في الدورة الجاية — كل ساعة. يعني الاستوك ممكن يتأخر لحد ساعة، بس مابيضيعش. بعد ٢٤ ساعة من غير نجاح بيتسجّل فشل نهائي.</li>
             </ol>
 
             <h4>إزاي بتشتغل المزامنة الشاملة (يدوية)</h4>
@@ -1030,7 +1047,7 @@ body {
 // ══════════════════════════════════════════════════════════════
 // §CONFIG
 // ══════════════════════════════════════════════════════════════
-const TOOL_VERSION = 'v2.2.0';
+const TOOL_VERSION = 'v2.2.1';
 
 // عدد الـ variants في صفحة المزامنة الشاملة وفي نداء ووردبريس الواحد — **للعرض في نافذة
 // التأكيد بس**. السلطة الحقيقية BULK_SYNC_PAGE_SIZE و WP_BATCH_SIZE في الـ Worker؛ لو اتغيّروا
@@ -1685,8 +1702,15 @@ async function runDiag() {
       ? d.checks
       : Object.entries(d.checks || {}).map(([k, v]) => ({ ok: v === true || v === 'ok', label: k, detail: String(v) }));
     const info = new Set(['envKeys', 'Origin', 'TOOL_VERSION', 'API_VERSION', 'throttleStatus', 'actualQueryCost', 'accessScopes']);
-    box.innerHTML = checks.map(c =>
-      `<div>${info.has(c.label) && c.ok ? 'ℹ️' : (c.ok ? '✅' : '❌')} <b>${esc(c.label)}</b> — ${esc(c.detail)}</div>`).join('');
+    // التفاصيل الطويلة (accessScopes · envKeys) بتتطوي: سطر ملخّص + «اضغط للعرض» — مش ١٠٠ صلاحية فوق بعض
+    box.innerHTML = checks.map(c => {
+      const icon = info.has(c.label) && c.ok ? 'ℹ️' : (c.ok ? '✅' : '❌');
+      const detail = String(c.detail ?? '');
+      if (detail.length <= 90) return `<div class="diag-row">${icon} <b>${esc(c.label)}</b> — ${esc(detail)}</div>`;
+      const items = detail.split(', ').length;
+      return `<details class="diag-row diag-details"><summary>${icon} <b>${esc(c.label)}</b> — ${items} عنصر (اضغط للعرض)</summary>` +
+             `<div class="diag-long">${esc(detail)}</div></details>`;
+    }).join('');
   } catch (e) {
     box.innerHTML = `<div style="color:var(--red-dark);font-weight:700;">❌ ${esc(e.message)}</div>`;
   } finally {
@@ -1722,7 +1746,7 @@ const LOG_TYPE_META = {
   empty_payload_bug:      { label: '⚠️ Payload ناقص',        cls: 'lt-warn',    desc: 'الحدث وصل من غير inventory_item_id أو من غير كمية صالحة.' },
   hmac_failed:            { label: '🔒 توقيع غلط',           cls: 'lt-bad',     desc: 'فشل التحقق من HMAC — سر التوقيع غلط أو الطلب مش من شوبيفاي.' },
   unexpected_error:       { label: '⚠️ خطأ غير متوقع',       cls: 'lt-warn',    desc: 'خطأ مش متوقّع أثناء المعالجة — التفاصيل في الملاحظات.' },
-  rate_limited:           { label: '⏳ مؤجّل — سقف الاستضافة', cls: 'lt-warn',  desc: 'المزامنة الشاملة: WordPress رفض بسبب سقف الاستضافة (429) — اتأجّل مش فشل، والشاملة بتعيد الصفحة.' },
+  rate_limited:           { label: '⏳ مؤجّل — سقف الاستضافة', cls: 'lt-warn',  desc: 'WordPress رفض بسبب سقف الاستضافة (429) — اتأجّل مش فشل. الشاملة: بتعيد الصفحة. الويبهوك: الحدث في طابور الإعادة وبيتبعت تلقائيًا كل ساعة.' },
   no_stock_change_skipped:{ label: 'ℹ️ مطابق — مفيش تعديل',  cls: 'lt-neutral', desc: 'المزامنة الشاملة: الاستوك على ووردبريس مطابق لشوبيفاي فعلًا — مفيش حاجة اتكتبت.' },
   quantity_unavailable:   { label: '⚠️ كمية مش متاحة',       cls: 'lt-warn',    desc: 'المزامنة الشاملة: الكمية مش رقم صالح أو تتبّع المخزون مقفول — اتوقفنا قبل الكتابة (مفيش تصفير).' },
   login:                  { label: '🔑 دخول',                cls: 'lt-neutral', desc: 'دخول موظف — مستثنى من السجل.' },
