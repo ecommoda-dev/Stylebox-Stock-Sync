@@ -2,7 +2,7 @@
 
 # Stylebox-Stock-Sync
 
-![version](https://img.shields.io/badge/version-v3.2.0-blue)
+![version](https://img.shields.io/badge/version-v3.3.0-blue)
 
 مزامنة استوك Shopify → WooCommerce (`stylebox.online`) عن طريق ويبهوك
 `inventory_levels/update` + **مزامنة شاملة يدوية** (`bulk_sync_all`)، وواجهة بتابين: مزامنة الاستوك وسجل كل عملية.

@@ -2,14 +2,14 @@
 
 # مزامنة استوك Shopify → WooCommerce (`Stylebox-Stock-Sync`)
 
-![version](https://img.shields.io/badge/version-v3.2.0-blue)
+![version](https://img.shields.io/badge/version-v3.3.0-blue)
 
 **بتعمل إيه:** مستقبِل ويبهوك `inventory_levels/update` من Shopify — بيعمل
 Triple-Check (SKU + GTIN + WordPress Variation Id) وبيحدّث استوك الـ variation
 على `stylebox.online`. والواجهة (تابين): **«📦 مزامنة الاستوك»** — شريط الحالة + **مزامنة شاملة يدوية**
 (`bulk_sync_all`، **جديد v3.2.0**) — و**«📜 سجل العمليات»** (قراءة فقط).
 **مين بيستخدمها:** مخزن · إدارة (السجل + المزامنة الشاملة)
-**الإصدار:** Worker `v3.2.0` (`?action=get_config`) · الواجهة `v2.2.0` (شريحة النسخة في الهيدر)
+**الإصدار:** Worker `v3.3.0` (`?action=get_config`) · الواجهة `v2.2.1` (شريحة النسخة في الهيدر)
 
 > 🔴 **العقد اتغيّر 21-11-2026:** الواجهة كانت «قراءة فقط» ومكتوب كده في نافذة «عن الأداة». من v2.2.0
 > فيها **زرار كتابة واحد** (المزامنة الشاملة) بطلب صريح من أحمد — اتوثّق هنا وفي «عن الأداة» **قبل** النشر.
@@ -32,7 +32,7 @@ Triple-Check (SKU + GTIN + WordPress Variation Id) وبيحدّث استوك ا�
 ## الاختبارات
 
 ```
-node test.mjs        ← الـ Worker: مسار الويبهوك · ٤٠ فحص
+node test.mjs        ← الـ Worker: مسار الويبهوك + طابور الإعادة + الشاملة · ١٠٧ فحص
 node check-html.mjs  ← الواجهة: بنية الـ CSS والربط في الـ JS
 ```
 
@@ -61,9 +61,9 @@ node check-html.mjs  ← الواجهة: بنية الـ CSS والربط في �
 | المسار / `?action=` | بيعمل إيه | البوابة |
 |---|---|---|
 | `POST /webhook` | استقبال `inventory_levels/update` من Shopify | **قبل** بوابة `WORKER_SECRET` — HMAC بس |
-| `?action=get_config` | إصدار الكود المنشور + وجود الأسرار (بالوجود بس) + `bulk.pageSize/wpBatchSize` — الاسم القديم `version` لسه شغّال | `Bearer WORKER_SECRET` |
+| `?action=get_config` | إصدار الكود المنشور + وجود الأسرار (بالوجود بس) + `bulk.pageSize/wpBatchSize` + `retryQueue` — الاسم القديم `version` لسه شغّال | `Bearer WORKER_SECRET` |
 | `?action=bulk_sync_all` | **(v3.2.0)** صفحة واحدة (٥٠ variant) من المزامنة الشاملة — `cursor` للصفحة الجاية + `employee` للتسجيل. الرد: `ok` · `scanned` · `linked` · `results` (٥ مفردات) · `deferred` · `rateLimited` · `retryAfterSec` · `throttleStatus` · `queryCost` · `hasMore` · `nextCursor` · `done`. لو `rateLimited:true` فـ`nextCursor` = **نفس cursor الصفحة** | `Bearer WORKER_SECRET` |
-| `?action=diag` | فحص ذاتي **بدون كتابة**: الأسرار (أسماء وأطوال) · `LOCATION_ID` · D1 · شوبيفاي OAuth والصلاحيات و`throttleStatus` · endpoint ووردبريس القديم **+ endpoint الدفعات** (`POST variation-stocks` بـ`items:[]` — **400 = شغّال**، `404` = السنيپت لسه ما اتلصقش) | `Bearer WORKER_SECRET` |
+| `?action=diag` | فحص ذاتي **بدون كتابة**: الأسرار (أسماء وأطوال) · `LOCATION_ID` · D1 · شوبيفاي OAuth والصلاحيات و`throttleStatus` · **endpoint الدفعات** (`POST variation-stocks` بـ`items:[]` — **400 = شغّال**، `404` = السنيپت لسه ما اتلصقش ⇒ الويبهوك والشاملة الاتنين واقفين) · **طابور الإعادة** (كام حدث مستني). endpoint ووردبريس القديم (`variation-stock/{id}`) اتشال من الفحص — الـ Worker مابقاش بيناديه | `Bearer WORKER_SECRET` |
 | `?action=get_stats` | شريط الحالة: آخر مزامنة ناجحة · آخر تسليمة ويبهوك · تجميع آخر ٢٤ ساعة | `Bearer WORKER_SECRET` |
 | `check_employee` · `register_pin` · `verify_employee` · `log_logout` · `get_employees` | تسجيل الدخول الموحّد | `Bearer WORKER_SECRET` |
 | `get_logs` · `get_logs_count` · `get_logs_export` | سجل العمليات + التصدير — فلاتر على السيرفر (`types` CSV · `search` · `dateFrom`/`dateTo`)، والتصدير بيرجّع `cap`/`total`/`truncated` | `Bearer WORKER_SECRET` |
@@ -164,6 +164,39 @@ wp_stock_sync_state (inventory_item_id TEXT PRIMARY KEY, last_triggered_at TEXT,
 بيمنع حدث قديم (retry أو تسليم out-of-order) من الكتابة فوق قيمة أحدث.
 المقارنة `INSERT .. ON CONFLICT .. WHERE` عملية **ذرّية واحدة** — مش قراءة ثم
 كتابة، فمفيش سباق بين تسليمتين متزامنتين لنفس الـ variant.
+
+```
+wp_stock_sync_retry (inventory_item_id PK, variation_id, variant_id, sku, quantity, triggered_at, claimed, attempts, first_queued_at, last_error, source, updated_at)
+```
+
+**جدول التاني (v3.3.0): طابور إعادة الويبهوك** — بيتعمل **تلقائيًا** (`CREATE TABLE IF NOT EXISTS` مرة لكل isolate؛ الـ SQL كمان في تعليق `§RETRY-QUEUE` لو حبيت تعمله بإيدك). تفاصيله تحت.
+
+## ♻️ طابور إعادة الويبهوك (v3.3.0 · 30-11-2026)
+
+**المشكلة:** ووردبريس بيرجّع `429` بجسم فاضي (سقف الاستضافة ≈ ٣٠ نداء/دقيقة، مشترك مع Workers تانية) في لحظات الضغط، وشوبيفاي مابتعيدش بعد الـ 200 ⇒ الاستوك بيفضل قديم. اتقاس في D1 (22→29-11-2026): **١٩ حدث فشلوا** (٦ على الـ POST + ١٣ على الـ GET) من ~١٬٥٠٠ حدث (<١٫٥٪)، كلهم من مسار الويبهوك (`origin` فاضي) — مفيش ولا صف شاملة.
+
+**السبب (متقاس مش مفترض):** كل حدث كان بيصرف **نداءين** (GET للـ triple-check + POST للكتابة). دقيقة فيها ١٩ حدث = ٣٨ نداء ⇒ فوق الحد (29-11 الساعة 12:48)، ودقيقة فيها ١٤ حدث = ٢٨ نداء عدّت (26-11 الساعة 13:15). وفي دقايق تانية (22-11) الحد اتكسر بنداءات أقل ⇒ فيه حركة تانية على الموقع ماعرفناش مصدرها. شاملة الأسعار **مش** السبب في الدقايق دي (صفوفها كلها `no_price_change_skipped` = فحص كاش D1 محلي بلا نداء ووردبريس).
+
+**الحل (٤ حاجات):**
+1. **نداء واحد لكل حدث:** الويبهوك بقى بيستخدم `variation-stocks` (نفس `flushStockBatch` بتاع الشاملة) بعنصر واحد — السيرفر بيعمل triple-check ويكتب. النص الأقل من الحمل. الـ endpoints القديمة اتشالت من الـ Worker.
+2. **`unchanged` ⇒ `no_stock_change_skipped`** (`result=already`) بدل `synced` — السيرفر مابيكتبش لو الكمية متطابقة.
+3. **429 فاضي ⇒ طابور مش ضياع:** الحدث بيتحفظ في `wp_stock_sync_retry` (صف واحد لكل `inventory_item_id` — الأحدث بيكسب)، بصف سجل `rate_limited` (`warning`، `extra.queued=true`)، **والحجز (claim) بيفضل** عشان إعادة تسليم نفس الحدث ماتتحسبش جديدة. **ممنوع retry/setTimeout جوّه `waitUntil`** (كل نداء زيادة وقت الضغط بيزوّد الـ 429 — نفس قاعدة `Stylebox-Price-Sync`). 429 بجسم JSON = خطأ عادي مش طابور.
+4. **Cron كل ساعة** (`wrangler.toml` → `[triggers] crons = ["0 * * * *"]`، قرار أحمد): بيشتغل دايمًا، **بس الطابور الفاضي = `SELECT` واحد وخروج من غير نداء لووردبريس**. اللي فيه (≤٢٠) بيتبعت **بنداء دفعات واحد**. النتيجة النهائية (`synced` بـ `origin=retry_queue` · `sku_mismatch`…) بتتسجّل والصف بيتمسح. لسه 429/خطأ عابر ⇒ الصف يفضل (`attempts+1`) **من غير صف سجل جديد** (ماتغرقش السجل كل ساعة). بعد **٢٤ محاولة أو ٢٤ ساعة** ⇒ `wp_update_failed` نهائي وبيتمسح.
+
+**حارس الترتيب شغّال في الطابور:** وقت التفريغ لو `wp_stock_sync_state` فيها طابع أحدث من طابع الصف ⇒ `stale_event_skipped` والصف بيتشال (ماتكتبش قيمة قديمة فوق أحدث).
+
+**التبعة المقبولة:** حدث اتّرفض ممكن يستنى **لحد ساعة** قبل ما الاستوك يتصلّح (الـ Cron كل ساعة). لتقليلها غيّر الـ cron (مثلًا `*/15 * * * *`) — سطر واحد في `wrangler.toml`.
+
+**حدود مقصودة (ماتعملتش):**
+- **٥xx / فشل شبكة** على نداء الويبهوك **مش بيتحط في الطابور** — بيتسجّل `unexpected_error` وبيرجّع الحجز زي الأول (مفيش ٥xx في سجل الـ ٨ أيام). لو ظهر، إضافته بسيطة على نفس الطابور.
+- الطابور مش مراقَب من الواجهة: 🩺 فحص النظام بيعرض عدده (`D1 retry queue`).
+
+مراقبة الطابور:
+
+```sql
+SELECT inventory_item_id, sku, quantity, attempts, first_queued_at, last_error FROM wp_stock_sync_retry ORDER BY first_queued_at;
+SELECT type, json_extract(extra,'$.origin') AS origin, COUNT(*) AS n, MAX(timestamp) AS last_ts FROM logs WHERE tool = 'wp_stock_sync' AND json_extract(extra,'$.origin') IN ('webhook','retry_queue') GROUP BY type, origin ORDER BY n DESC;
+```
 
 ## 🔁 المزامنة الشاملة (v3.2.0 · 21-11-2026)
 
@@ -427,10 +460,12 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 > `ecommoda-constants` v6.0.1: الرقم من بصمة `Stylebox-Price-Sync` (19-11-2026) — ماتقرتش المهارة نفسها في جلسة 21-11، والمفردات (§12) المستخدمة هنا هي نفس اللي في الأسعار.
 > `shopify-webhook-helper` v1.0.0: ماتلمسش مسار الويبهوك في الجولة دي (غير إضافة `result`/`stage` على الصفوف) — الرقم مش متراجع.
 
-آخر مطابقة: 21-11-2026 · `index.js` v3.2.0 · `index.html` v2.2.0
+آخر مطابقة: 30-11-2026 · `index.js` v3.3.0 · `index.html` v2.2.1
 
 🔴 معلّقة:
-- 🔴 **سنيپت `variation-stocks` لسه ما اتلصقش على ووردبريس** (الريبو فيه الملف: `wordpress/variation-stocks-snippet.php`). من غيره المزامنة الشاملة بتفشل بأول دفعة برسالة صريحة ⇒ **يتلصق قبل أول تشغيل** (ترتيب النشر فوق).
+- ✅ **سنيپت `variation-stocks` اتلصق وشغّال** (🩺 فحص النظام 30-11-2026: `WooCommerce batch endpoint ✅ — 400 على items فاضية`). ⚠️ **ومن v3.3.0 الويبهوك نفسه بيعتمد عليه** — لو اتشال من الموقع كل حدث بيفشل `unexpected_error` (برسالة بتسمّي الـ endpoint).
+- 🔴 **اختبار حي بعد نشر v3.3.0:** ١) `?action=get_config` ⇒ `3.3.0` و`retryQueue.cron='hourly'` ٢) 🩺 فحص النظام ⇒ `D1 retry queue ✅` (الجدول بيتعمل أول مرة) ٣) غيّر مخزون variant مربوط ⇒ صف `synced` أو `no_stock_change_skipped` بـ `extra.origin='webhook'` **ونداء ووردبريس واحد** ٤) تأكد في Cloudflare → Settings → Triggers إن الـ Cron `0 * * * *` ظاهر ٥) بعد أول 429 حقيقي: صف `rate_limited` (`queued`) ثم `synced` بـ `origin=retry_queue` في الساعة الجاية.
+- 🟡 **حركة تانية على نافذة الـ 429 مصدرها مجهول** (22-11 الساعة 07:42 و11:38: نداءات الاستوك لوحدها ~١٨–٢٦ ومع ذلك فشلوا). الطابور بيعالج الأثر مش السبب. لو لسه بيتكرر: افحص Workers الأوردرات/Bosta وزيارات الموقع نفسه.
 - ⚠️ **تكلفة استعلام الشاملة على شوبيفاي مقدّرة مش مقيسة** (~٥ نقط/variant ⇒ ~٢٥٠ للصفحة، أقل من ٧٠٠). أول تشغيل بيرجّع `queryCost` و`throttleStatus` في الرد — لو `actualQueryCost` طلع أعلى بكتير، `BULK_SYNC_PAGE_SIZE = floor(700 ÷ التكلفة للـ variant)` (والاستعلام نفسه اتجرّب على Shopify MCP/`2026-10` وصالح).
 - ⚠️ **اختبار حي بعد النشر (v3.2.0):** 🩺 فحص النظام ← `WooCommerce batch endpoint ✅` ← شاملة صفحة واحدة ← صف `synced` + مطابقة الكمية على الموقع ← الكاملة. وارجع للاستعلام فوق. ماتشغّلش شاملة الأسعار والاستوك في نفس الوقت (نافذة 429 مشتركة).
 - 🟡 **الاستوك السالب** يتبعت زي ما هو (ويبهوك وشاملة) — لو عايزه يتقفل عند صفر، قرار منتج.
@@ -442,6 +477,8 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 ## عطل مفتوح: WordPress بيرجّع 404 (من 09-09-2026)
 
 **مش من الأداة دي ولا من النقل** — متسجّل هنا لأنه بيخفي نجاح النقل.
+
+> ℹ️ **تحديث v3.3.0:** `wcGetVariationStock` اتشالت (الويبهوك بقى على `variation-stocks`: `not_found` من السيرفر ⇒ `wp_variation_not_found`، و404 `rest_no_route` ⇒ `unexpected_error` باسم الـ endpoint). الفقرة دي تاريخ العطل.
 
 `wcGetVariationStock` بترجّع `null` على 404، فبيتسجّل `wp_variation_not_found`
 وبنوقف قبل أي كتابة. الأرقام:
@@ -509,6 +546,6 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 - **إعادة تسمية الـ Worker** مؤجَّلة بقرار المشروع (§1 قرار ٦).
 
 
-آخر تحديث: 21-11-2026 — 10:43 — v3.2.0: المزامنة الشاملة (bulk_sync_all) + endpoint الدفعات + تابين + result/stage على كل الصفوف
+آخر تحديث: 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
 
 </div>
