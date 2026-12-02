@@ -2,14 +2,14 @@
 
 # مزامنة استوك Shopify → WooCommerce (`Stylebox-Stock-Sync`)
 
-![version](https://img.shields.io/badge/version-v3.3.0-blue)
+![version](https://img.shields.io/badge/version-v3.4.0-blue)
 
 **بتعمل إيه:** مستقبِل ويبهوك `inventory_levels/update` من Shopify — بيعمل
 Triple-Check (SKU + GTIN + WordPress Variation Id) وبيحدّث استوك الـ variation
 على `stylebox.online`. والواجهة (تابين): **«📦 مزامنة الاستوك»** — شريط الحالة + **مزامنة شاملة يدوية**
 (`bulk_sync_all`، **جديد v3.2.0**) — و**«📜 سجل العمليات»** (قراءة فقط).
 **مين بيستخدمها:** مخزن · إدارة (السجل + المزامنة الشاملة)
-**الإصدار:** Worker `v3.3.0` (`?action=get_config`) · الواجهة `v2.2.1` (شريحة النسخة في الهيدر)
+**الإصدار:** Worker `v3.4.0` (`?action=get_config`) · الواجهة `v2.2.2` (شريحة النسخة في الهيدر)
 
 > 🔴 **العقد اتغيّر 21-11-2026:** الواجهة كانت «قراءة فقط» ومكتوب كده في نافذة «عن الأداة». من v2.2.0
 > فيها **زرار كتابة واحد** (المزامنة الشاملة) بطلب صريح من أحمد — اتوثّق هنا وفي «عن الأداة» **قبل** النشر.
@@ -32,7 +32,7 @@ Triple-Check (SKU + GTIN + WordPress Variation Id) وبيحدّث استوك ا�
 ## الاختبارات
 
 ```
-node test.mjs        ← الـ Worker: مسار الويبهوك + طابور الإعادة + الشاملة · ١٠٧ فحص
+node test.mjs        ← الـ Worker: مسار الويبهوك + طابور الإعادة (429 + 52x) + الشاملة
 node check-html.mjs  ← الواجهة: بنية الـ CSS والربط في الـ JS
 ```
 
@@ -141,6 +141,7 @@ type  : synced · not_linked_yet · sku_mismatch · gtin_mismatch ·
         location_skipped · stale_event_skipped · no_triggered_at_header ·
         empty_payload_bug · hmac_failed · unexpected_error · login · logout ·
         rate_limited · no_stock_change_skipped · quantity_unavailable   ← (٣ جداد v3.2.0 — المزامنة الشاملة)
+        wp_unavailable_queued   ← (v3.4.0 — الموقع واقع لحظيًا: 52x/5xx/شبكة ⇒ طابور)
 ```
 
 > ℹ️ **كل صفوف الأداة من v3.2.0 فيها `extra.result` و`extra.stage`** (مفردات `constants` §12) — الويبهوك كمان،
@@ -187,8 +188,22 @@ wp_stock_sync_retry (inventory_item_id PK, variation_id, variant_id, sku, quanti
 
 **التبعة المقبولة:** حدث اتّرفض ممكن يستنى **لحد ساعة** قبل ما الاستوك يتصلّح (الـ Cron كل ساعة). لتقليلها غيّر الـ cron (مثلًا `*/15 * * * *`) — سطر واحد في `wrangler.toml`.
 
+## ♻️ أعطال الموقع العابرة (v3.4.0 · 02-12-2026 — حادث 525)
+
+**الحادث:** 01-12-2026 10:01 UTC نداء الدفعة رجّع `525` (Cloudflare: فشل SSL handshake مع الـ origin) فاتسجّل `unexpected_error` والحجز اترجّع **من غير إعادة** ⇒ Shopify=7 وWooCommerce=8 للـ variation `14125`. اتكرر قبل كده (`520` يوم 23-11 و`525` يوم 29-11 — صفوف D1 `531793` · `556620` · `565379`). **سبب الموقع نفسه (SSL/Cloudflare/Hostinger) لسه ما اتأكدش** — مش بج في الكود.
+
+**اللي اتغيّر:** أي ردّ `502/503/504/520–526` أو فشل شبكة/timeout (`AbortSignal.timeout` ٢٥ ث) على نداء الدفعة بقى `WpUnavailableError` (مش `unexpected_error`):
+- **الويبهوك:** نفس مسار الـ 429 بالظبط — الحدث في `wp_stock_sync_retry` والحجز بيفضل، وصف سجل `wp_unavailable_queued` (`warning`، `extra.queued=true`، `extra.httpStatus` — `null` للشبكة/timeout). الـ Cron كل ساعة بيعيده. حارس الترتيب شغّال (`stale_event_skipped`).
+- **Circuit breaker:** أول عطل بيوقف الدورة (مفيش دفعات تانية على موقع واقع). **الشاملة:** نفس سلوك الـ 429 — الصفحة بتتعاد من نفس الـ cursor (`rateLimited:true`، `deferred`)، والواجهة بتستنى `retryAfterSec` الافتراضي.
+- **Cron:** الموقع لسه واقع ⇒ الصف يفضل (`attempts+1`) من غير صف سجل جديد. السقف زي ما هو: **٢٤ محاولة أو ٢٤ ساعة** ⇒ `wp_update_failed` نهائي وبيتمسح.
+- **اللي ما اتغيّرش:** `400/401/403/404/500` وردّ مش JSON وأخطاء التحقق = `unexpected_error` من غير إعادة (فشل حقيقي مش عابر). 429 فاضي = `rate_limited` زي الأول، و429 بجسم JSON = خطأ عادي.
+- **الـ lookup stage** (`WP GET failed`): اتشال أصلًا في v3.3.0 (مفيش GET لووردبريس) — الحدثين 520/525 القدام كانوا على المسار القديم.
+
+⚠️ **الـ timeout ممكن يبقى كتابة اتنفّذت فعلًا** والردّ ضاع — الإعادة آمنة لأن الـ endpoint بيضبط الكمية (idempotent) والسيرفر بيرجّع `unchanged`.
+
 **حدود مقصودة (ماتعملتش):**
-- **٥xx / فشل شبكة** على نداء الويبهوك **مش بيتحط في الطابور** — بيتسجّل `unexpected_error` وبيرجّع الحجز زي الأول (مفيش ٥xx في سجل الـ ٨ أيام). لو ظهر، إضافته بسيطة على نفس الطابور.
+- **مصالحة دورية** Shopify↔WooCommerce (حل 3 في ملف الحادث) — قرار منتج لسه ما اتاخدش؛ الشاملة اليدوية هي شبكة الأمان.
+- **٥٠٠ (500)** مش في القايمة عن قصد (الموقع بيرجّعه تحت ضغط التوازي — خطأ مش عطل بنية تحتية).
 - الطابور مش مراقَب من الواجهة: 🩺 فحص النظام بيعرض عدده (`D1 retry queue`).
 
 مراقبة الطابور:
@@ -450,7 +465,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
-| ecommoda-worker-builder | v4.2.0 |
+| ecommoda-worker-builder | v4.4.1 |
 | ecommoda-constants | v6.0.1 |
 | woocommerce-sync-helper | v2.2.0 |
 | shopify-graphql-helper | v3.2.0 |
@@ -460,7 +475,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 > `ecommoda-constants` v6.0.1: الرقم من بصمة `Stylebox-Price-Sync` (19-11-2026) — ماتقرتش المهارة نفسها في جلسة 21-11، والمفردات (§12) المستخدمة هنا هي نفس اللي في الأسعار.
 > `shopify-webhook-helper` v1.0.0: ماتلمسش مسار الويبهوك في الجولة دي (غير إضافة `result`/`stage` على الصفوف) — الرقم مش متراجع.
 
-آخر مطابقة: 30-11-2026 · `index.js` v3.3.0 · `index.html` v2.2.1
+آخر مطابقة: 02-12-2026 · `index.js` v3.4.0 · `index.html` v2.2.2
 
 🔴 معلّقة:
 - ✅ **سنيپت `variation-stocks` اتلصق وشغّال** (🩺 فحص النظام 30-11-2026: `WooCommerce batch endpoint ✅ — 400 على items فاضية`). ⚠️ **ومن v3.3.0 الويبهوك نفسه بيعتمد عليه** — لو اتشال من الموقع كل حدث بيفشل `unexpected_error` (برسالة بتسمّي الـ endpoint).
@@ -546,6 +561,6 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 - **إعادة تسمية الـ Worker** مؤجَّلة بقرار المشروع (§1 قرار ٦).
 
 
-آخر تحديث: 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
+آخر تحديث: 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
 
 </div>

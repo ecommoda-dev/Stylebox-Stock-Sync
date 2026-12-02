@@ -766,7 +766,16 @@ body {
       <div class="eco-modal-body">
         <div class="cl-version-block">
           <div class="cl-version-row">
-            <span class="cl-ver-badge" id="clLatestVerBadge">v2.2.1</span>
+            <span class="cl-ver-badge" id="clLatestVerBadge">v2.2.2</span>
+            <span class="cl-ver-date">02-12-2026</span>
+          </div>
+          <ul class="cl-items">
+            <li class="cl-item"><span class="cl-tag fix">إصلاح</span><span>الويبهوك (Worker <code>v3.4.0</code>): لما الموقع يقع لحظيًا (<code>525</code> / <code>520</code> / <code>502–504</code> / فشل شبكة) الحدث بقى بيتحفظ في طابور الإعادة بدل ما يضيع ويسيب فرق استوك. نوع جديد في السجل: <code>wp_unavailable_queued</code> (⏳ مؤجّل — الموقع مش متاح). <code>MIN_WORKER_VERSION</code> فضلت <code>3.2.0</code>.</span></li>
+          </ul>
+        </div>
+        <div class="cl-version-block">
+          <div class="cl-version-row">
+            <span class="cl-ver-badge">v2.2.1</span>
             <span class="cl-ver-date">30-11-2026</span>
           </div>
           <ul class="cl-items">
@@ -928,7 +937,7 @@ body {
               <li><code>IDLE_TIMEOUT_MIN</code> — 60 دقيقة لكل الأدوات بلا استثناء (ممنوع تغييرها لأداة بعينها)</li>
               <li><code>WORKER_URL</code> — ثابت في الكود، مش إعداد ومش <code>localStorage</code> (Standards #28)</li>
               <li><code>LS_SECRET</code> — <code>stylebox_stock_sync_worker_secret</code> — المفتاح الوحيد المخزّن</li>
-              <li><code>LOG_TYPE_META</code> — الاسم والتصنيف اللوني لكل نوع (١٨ نوع: الخمستاشر + <code>rate_limited</code> · <code>no_stock_change_skipped</code> · <code>quantity_unavailable</code>)</li>
+              <li><code>LOG_TYPE_META</code> — الاسم والتصنيف اللوني لكل نوع (١٩ نوع: الخمستاشر + <code>rate_limited</code> · <code>no_stock_change_skipped</code> · <code>quantity_unavailable</code> · <code>wp_unavailable_queued</code>)</li>
               <li><code>BULK_PAGE_HINT = 50</code> · <code>WP_BATCH_HINT = 20</code> — للعرض في نافذة التأكيد بس؛ السلطة <code>BULK_SYNC_PAGE_SIZE</code> و<code>WP_BATCH_SIZE</code> في الـ Worker</li>
               <li><code>BULK_BACKOFF_SEC = [90, 120, 150]</code> · <code>BULK_PAGE_GAP_MS = 1500</code> — انتظار الـ 429 والفاصل بين الصفحات</li>
               <li><code>bulkCursor / bulkPages / bulkScanned / bulkLinked / bulkResults / bulkResume</code> — حالة المزامنة الشاملة، في الذاكرة فقط (بترجع للصفر لو الصفحة اتقفلت أو الموظف خرج)</li>
@@ -1047,7 +1056,7 @@ body {
 // ══════════════════════════════════════════════════════════════
 // §CONFIG
 // ══════════════════════════════════════════════════════════════
-const TOOL_VERSION = 'v2.2.1';
+const TOOL_VERSION = 'v2.2.2';
 
 // عدد الـ variants في صفحة المزامنة الشاملة وفي نداء ووردبريس الواحد — **للعرض في نافذة
 // التأكيد بس**. السلطة الحقيقية BULK_SYNC_PAGE_SIZE و WP_BATCH_SIZE في الـ Worker؛ لو اتغيّروا
@@ -1747,6 +1756,7 @@ const LOG_TYPE_META = {
   hmac_failed:            { label: '🔒 توقيع غلط',           cls: 'lt-bad',     desc: 'فشل التحقق من HMAC — سر التوقيع غلط أو الطلب مش من شوبيفاي.' },
   unexpected_error:       { label: '⚠️ خطأ غير متوقع',       cls: 'lt-warn',    desc: 'خطأ مش متوقّع أثناء المعالجة — التفاصيل في الملاحظات.' },
   rate_limited:           { label: '⏳ مؤجّل — سقف الاستضافة', cls: 'lt-warn',  desc: 'WordPress رفض بسبب سقف الاستضافة (429) — اتأجّل مش فشل. الشاملة: بتعيد الصفحة. الويبهوك: الحدث في طابور الإعادة وبيتبعت تلقائيًا كل ساعة.' },
+  wp_unavailable_queued:  { label: '⏳ مؤجّل — الموقع مش متاح', cls: 'lt-warn',  desc: 'الموقع رجّع 52x/5xx أو فشل شبكة لحظيًا (زي 525) — اتأجّل مش فشل. الويبهوك: الحدث في طابور الإعادة وبيتبعت تلقائيًا كل ساعة. الشاملة: اتوقفت الدورة وتتعاد الصفحة.' },
   no_stock_change_skipped:{ label: 'ℹ️ مطابق — مفيش تعديل',  cls: 'lt-neutral', desc: 'المزامنة الشاملة: الاستوك على ووردبريس مطابق لشوبيفاي فعلًا — مفيش حاجة اتكتبت.' },
   quantity_unavailable:   { label: '⚠️ كمية مش متاحة',       cls: 'lt-warn',    desc: 'المزامنة الشاملة: الكمية مش رقم صالح أو تتبّع المخزون مقفول — اتوقفنا قبل الكتابة (مفيش تصفير).' },
   login:                  { label: '🔑 دخول',                cls: 'lt-neutral', desc: 'دخول موظف — مستثنى من السجل.' },

@@ -1,11 +1,11 @@
 // EcomModa — Stylebox Stock Sync (Worker)
-// skills: worker-builder v4.2.0 · html-builder v9.1.1 · constants v6.0.1 · woocommerce-sync-helper v2.2.0 · shopify-graphql-helper v3.2.0 · shopify-webhook-helper v1.0.0 — 21-11-2026
+// skills: worker-builder v4.4.1 · html-builder v9.1.1 · constants v6.0.1 · woocommerce-sync-helper v2.2.0 · shopify-graphql-helper v3.2.0 · shopify-webhook-helper v1.0.0 — 21-11-2026
 // ══════════════════════════════════════════════════════
 // ══════════════════════════════════════════════════════
 // §CONSTANTS
 // ══════════════════════════════════════════════════════
 const TOOL_NAME = 'wp_stock_sync';
-const TOOL_VERSION = '3.3.0';
+const TOOL_VERSION = '3.4.0';
 const LOG_EXPORT_MAX = 2000;   // سقف التصدير — بيرجع للواجهة كـ `cap` عشان
                                // تعرف إن الملف اتقص بدل ما تقول «تم ✓» على ناقص
 const API_VERSION = '2026-10';   // اتفحص على Shopify MCP 18-11-2026 — inventoryItem.variants سليم
@@ -55,6 +55,14 @@ const RETRY_QUEUE_BATCH  = WP_BATCH_SIZE;          // أقصى عدد بيتفر
 const RETRY_MAX_AGE_MS   = 24 * 60 * 60 * 1000;    // بعد ٢٤ ساعة الحدث بيتسجّل فشل نهائي ويتشال
 const RETRY_MAX_ATTEMPTS = 24;                     // ≈ ٢٤ دورة (كل ساعة)
 
+// ─── §CONSTANTS::wpUnavailable (v3.4.0 · حادث 525 يوم 01-12-2026) ───
+// الموقع واقع/عنده مشكلة SSL مع Cloudflare لحظيًا (520–526 · 502–504 · فشل شبكة · timeout) = عطل **عابر**
+// مش رفض نهائي: الحدث بيدخل نفس طابور الـ 429 بدل unexpected_error (وإلا بيضيع للأبد — شوبيفاي مابتعيدش).
+// 400/401/403/404 وردّ JSON غير مطابق **مش** هنا — فشل حقيقي يفضل unexpected_error.
+// مصدر الرقم: صفوف D1 565379 (525 write) · 556620 (525 lookup) · 531793 (520 lookup).
+const WP_UNAVAILABLE_STATUSES = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525, 526]);
+const WP_FETCH_TIMEOUT_MS = 25000;   // أطول من الـ ٨–١٢ ث المعتادة، وأقصر من حد waitUntil
+
 // ════════════════════════════════════════════════════════════
 // §LOG-REG — الحارس الديناميكي لقيم اللوج (الطبقة ٥)
 // ════════════════════════════════════════════════════════════
@@ -68,7 +76,7 @@ const LOG_REGISTRY = {
     'location_skipped', 'no_triggered_at_header', 'not_linked_yet',
     'sku_mismatch', 'stale_event_skipped', 'synced', 'unexpected_error',
     'variant_not_found', 'wp_update_failed', 'wp_variation_not_found',
-    'rate_limited', 'no_stock_change_skipped', 'quantity_unavailable',
+    'rate_limited', 'no_stock_change_skipped', 'quantity_unavailable', 'wp_unavailable_queued',
   ]),
 };
 
@@ -556,16 +564,32 @@ class RateLimitError extends Error {
   }
 }
 
+// 52x/5xx/شبكة/timeout = الموقع مش متاح لحظيًا. httpStatus=null لفشل الشبكة والـ timeout.
+class WpUnavailableError extends Error {
+  constructor(httpStatus, detail) {
+    super(httpStatus ? `WP batch failed: ${httpStatus} ${detail || ''}`.trim() : `WP batch: فشل شبكة/timeout — ${detail || ''}`.trim());
+    this.name = 'WpUnavailableError';
+    this.httpStatus = httpStatus;
+  }
+}
+
 async function wcBatchUpdateStock(env, items) {
-  const res = await fetch(
-    `${String(env.WP_BASE_URL).replace(/\/$/, '')}/wp-json/ecommoda/v1/variation-stocks`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-EcomModa-Secret': env.WP_SYNC_SECRET },
-      body: JSON.stringify({ items }),
-    }
-  );
-  const text = await res.text();
+  let res, text;
+  try {
+    res = await fetch(
+      `${String(env.WP_BASE_URL).replace(/\/$/, '')}/wp-json/ecommoda/v1/variation-stocks`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-EcomModa-Secret': env.WP_SYNC_SECRET },
+        body: JSON.stringify({ items }),
+        signal: AbortSignal.timeout(WP_FETCH_TIMEOUT_MS),
+      }
+    );
+    text = await res.text();
+  } catch (e) {
+    throw new WpUnavailableError(null, e?.message || String(e));
+  }
+  if (WP_UNAVAILABLE_STATUSES.has(res.status)) throw new WpUnavailableError(res.status, text.slice(0, 120));
   if (res.status === 429) {
     // 429 بجسم **فاضي** = سقف الاستضافة (اتقفل قبل ما PHP يشتغل) → circuit breaker.
     // 429 بجسم JSON = حاجة تانية (بلجن/ووكومرس) → خطأ عادي، مش rate limit.
@@ -767,7 +791,7 @@ async function drainRetryQueue(env, now = Date.now()) {
       retryLater: false, lastError: null,
       // 429 أو أي خطأ عابر في النداء ⇒ الصف يفضل في الطابور (من غير صف سجل جديد كل ساعة)
       log: async (entry) => {
-        if (entry.type === 'rate_limited' || entry.type === 'unexpected_error') {
+        if (entry.type === 'rate_limited' || entry.type === 'wp_unavailable_queued' || entry.type === 'unexpected_error') {
           p.retryLater = true; p.lastError = entry.notes || entry.type; return true;
         }
         return rlog(entry);
@@ -1304,10 +1328,11 @@ async function processInventoryWebhook(env, payload, meta) {
         wordpressVariationId: variant.wordpressVariationId, locationId,
       },
       syncNote: () => `تمّت مزامنة الاستوك بنجاح (${Date.now() - startedAt}ms)`,
-      deferred: false, deferNote: null, retryAfterSec: null,
+      deferred: false, deferNote: null, retryAfterSec: null, deferType: null, httpStatus: null,
       log: async (entry) => {
-        if (entry.type === 'rate_limited') {      // flushStockBatch بلّغ بالـ 429 — القرار (طابور/فشل) هنا تحت
+        if (entry.type === 'rate_limited' || entry.type === 'wp_unavailable_queued') {   // flushStockBatch بلّغ بـ 429 أو 52x — القرار (طابور/فشل) هنا تحت
           p.deferred = true; p.deferNote = entry.notes; p.retryAfterSec = entry.extra?.retryAfterSec ?? null;
+          p.deferType = entry.type; p.httpStatus = entry.extra?.httpStatus ?? null;
           return true;
         }
         const ok = await safeWriteLog(env.DB, { tool: TOOL_NAME, sku: variant.sku, ...entry });
@@ -1332,10 +1357,13 @@ async function processInventoryWebhook(env, payload, meta) {
       } catch (e) { qErr = e; }
 
       if (q?.queued) {
+        const unavail = p.deferType === 'wp_unavailable_queued';
         await safeWriteLog(env.DB, {
-          tool: TOOL_NAME, type: 'rate_limited', sku: variant.sku, valueAfter: available,
-          notes: 'WordPress رفض بسبب سقف الاستضافة (429) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ساعة)',
-          extra: { result: 'warning', stage: 'write', ...p.base, retryAfterSec: p.retryAfterSec, queued: true, claimKept: !!claimedTriggeredAt },
+          tool: TOOL_NAME, type: unavail ? 'wp_unavailable_queued' : 'rate_limited', sku: variant.sku, valueAfter: available,
+          notes: unavail
+            ? `الموقع مش متاح لحظيًا (${p.httpStatus ? 'HTTP ' + p.httpStatus : 'شبكة/timeout'}) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ساعة)`
+            : 'WordPress رفض بسبب سقف الاستضافة (429) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ساعة)',
+          extra: { result: 'warning', stage: 'write', ...p.base, retryAfterSec: p.retryAfterSec, httpStatus: p.httpStatus, queued: true, claimKept: !!claimedTriggeredAt },
         });
         if (q.replaced) {
           await safeWriteLog(env.DB, {
@@ -1532,6 +1560,20 @@ async function flushStockBatch(env, pendingList) {
           outcomes[i] = 'deferred';
         }
         return { outcomes, rateLimited: true, retryAfterSec: e.retryAfterSec };
+      }
+      if (e instanceof WpUnavailableError) {
+        // 🔴 circuit breaker زي الـ 429: أول 52x يوقف الدورة (مفيش دفعات تانية على موقع واقع). القرار (طابور/فشل) عند المنادي.
+        for (let i = start; i < n; i++) {
+          const p = pendingList[i];
+          await p.log({
+            type: 'wp_unavailable_queued',
+            notes: `الموقع مش متاح لحظيًا (${e.httpStatus ? 'HTTP ' + e.httpStatus : 'شبكة/timeout'}) — اتوقفت الدورة والحجز اترجّع ولازم الحدث يتعاد`,
+            extra: { result: 'warning', stage: 'write', ...p.base, httpStatus: e.httpStatus },
+          });
+          await p.release();
+          outcomes[i] = 'deferred';
+        }
+        return { outcomes, rateLimited: true, unavailable: true, retryAfterSec: null };
       }
       // أي خطأ تاني على الدفعة كلها: unexpected_error + إرجاع الحجز، وكمّل للدفعة اللي بعدها
       for (let i = start; i < end; i++) outcomes[i] = await failUnexpected(pendingList[i], `فشل نداء الدفعة: ${e.message || e}`);
