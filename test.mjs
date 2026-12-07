@@ -1,5 +1,5 @@
 // EcomModa — Stylebox Stock Sync · اختبارات مسار الويبهوك
-// skills: worker-builder v4.2.0 · woocommerce-sync-helper v2.2.0 · shopify-webhook-helper v1.0.0 — 30-11-2026 (v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة)
+// skills: worker-builder v4.2.0 · woocommerce-sync-helper v2.2.0 · shopify-webhook-helper v1.0.0 — 07-12-2026 (v3.5.0: خنق not_linked_yet + شيل السر القديم + Cron ١٥ دقيقة)
 //
 // التشغيل:  node test.mjs        (بلا أي تنصيب — مفيش dependencies خالص)
 //
@@ -56,12 +56,14 @@ function makeDB() {
   const logs = [];
   const state = new Map(); // inventory_item_id -> { last_triggered_at }
   const retry = new Map(); // inventory_item_id -> صف wp_stock_sync_retry (v3.3.0)
-  const hooks = { failRetryInsert: false };
+  const unlinked = new Map(); // inventory_item_id -> last_unlinked_logged_at (v3.5.0 — خنق not_linked_yet)
+  const hooks = { failRetryInsert: false, failUnlinked: false };
 
   return {
     logs,
     state,
     retry,
+    unlinked,
     hooks,
     prepare(sql) {
       let binds = [];
@@ -77,6 +79,15 @@ function makeDB() {
             });
             return { meta: { changes: 1 } };
           }
+          if (/last_unlinked_logged_at/.test(sql) && /INSERT INTO wp_stock_sync_state/.test(sql)) {
+            // نفس شرط الـ SQL: الصف جديد أو آخر تسجيل أقدم من cutoff
+            if (hooks.failUnlinked) throw new Error('D1 throttle failed (مقصود)');
+            const [id, , iso, cutoff] = binds;
+            const cur = unlinked.get(id);
+            if (cur === undefined || cur < cutoff) { unlinked.set(id, iso); return { meta: { changes: 1 } }; }
+            return { meta: { changes: 0 } };
+          }
+          if (/ALTER TABLE wp_stock_sync_state/.test(sql)) return { meta: { changes: 0 } };
           if (/INSERT INTO wp_stock_sync_state/.test(sql)) {
             const [id, trig] = binds;
             const cur = state.get(id);
@@ -132,6 +143,10 @@ function makeDB() {
         },
 
         async all() {
+          if (/FROM wp_stock_sync_retry ORDER BY first_queued_at ASC LIMIT/.test(sql)) {
+            const rows = [...retry.values()].sort((a, b) => a.first_queued_at.localeCompare(b.first_queued_at)).slice(0, binds[0]);
+            return { results: rows.map(r => ({ ...r })) };
+          }
           if (/SELECT \* FROM wp_stock_sync_retry/.test(sql)) {
             const rows = [...retry.values()].sort((a, b) => a.first_queued_at.localeCompare(b.first_queued_at)).slice(0, binds[0]);
             return { results: rows.map(r => ({ ...r })) };
@@ -149,7 +164,6 @@ const ENV = {
   WORKER_SECRET: 'worker-secret',
   CLIENT_ID: 'client-id',
   CLIENT_SECRET: 'app-secret',            // ← سر توقيع الاشتراك الجديد
-  SHOPIFY_WEBHOOK_SECRET: 'store-secret', // ← سر توقيع اشتراك الداشبورد القديم
   WP_SYNC_SECRET: 'wp-secret',
   SHOP_DOMAIN: 'shop.myshopify.com',
   LOCATION_ID: '98849620290',
@@ -272,13 +286,13 @@ suite('١. المسار السليم — موقّع بـ CLIENT_SECRET (النظ
         JSON.stringify(r.logs[0]?.extra));
 }
 
-suite('٢. سر الداشبورد القديم لسه مقبول أثناء فترة النقل');
+suite('٢. سر الداشبورد القديم اتشال (v3.5.0) — بقى 401 زي أي توقيع غلط');
 {
   net = healthyNet();
   const r = await post(PAYLOAD, { secret: 'store-secret' });
-  check('التسليمة اتقبلت', r.logs[0]?.type === 'synced', JSON.stringify(r.logs));
-  check('متعلّمة إنها بالسر القديم',
-        r.logs[0]?.extra?.signedWith === 'SHOPIFY_WEBHOOK_SECRET', JSON.stringify(r.logs[0]?.extra));
+  check('التسليمة بالسر القديم بتتقفل 401', r.status === 401, `رد بـ ${r.status}`);
+  check('بتتسجّل hmac_failed ومفيش مزامنة', r.logs[0]?.type === 'hmac_failed' && !net.wpBatchCalls, JSON.stringify(r.logs));
+  check('الكود مابقاش بيعتمد على env.SHOPIFY_WEBHOOK_SECRET (حتى لو موجود)', (await post(PAYLOAD, { secret: 'store-secret' })).status === 401);
 }
 
 suite('٣. توقيع مزوّر');
@@ -612,7 +626,7 @@ suite('١٧. المزامنة الشاملة (bulk_sync_all) — v3.2.0');
   check('diag: فيه فحص endpoint الدفعات وعدّى على 400', dj.checks.some(c => c.label === 'WooCommerce batch endpoint' && c.ok), JSON.stringify(dj.checks.filter(c => /batch/.test(c.label))));
   const cres = await worker.fetch(new Request('https://w/?action=get_config', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx);
   const cj = await cres.json();
-  check('get_config: version=3.4.0 + حجم الصفحة والدفعة + طابور الإعادة', cj.version === '3.4.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === 'hourly', JSON.stringify(cj));
+  check('get_config: version=3.5.0 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.5.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
 }
 
 suite('١٨. مسار الويبهوك v3.3.0 — نداء واحد + طابور إعادة لـ 429 + Cron');
@@ -705,7 +719,7 @@ suite('١٨. مسار الويبهوك v3.3.0 — نداء واحد + طابور
   // ط-٢) سقف المحاولات لوحده (الحدث لسه جديد في السن) ⇒ فشل نهائي
   const dbI2 = makeDB();
   await queueOne(dbI2);
-  dbI2.retry.get(ID).attempts = 24;
+  dbI2.retry.get(ID).attempts = 96;
   net = healthyNet(); net.wpBatchCalls = 0;
   await runCron(dbI2);
   check('Cron + ٢٤ محاولة: wp_update_failed نهائي والصف اتمسح ومفيش نداء', dbI2.logs.at(-1)?.type === 'wp_update_failed' && dbI2.retry.size === 0 && !net.wpBatchCalls, JSON.stringify(dbI2.logs.at(-1)));
@@ -815,6 +829,52 @@ suite('١٩. حادث 525 (01-12-2026) — أعطال الموقع العابر�
   check('الشاملة + 525: rateLimited=true ونداء واحد بس ومفيش error',
     body.rateLimited === true && net.wpBatchCalls === 1 && body.results.error === 0 && body.deferred === 25, JSON.stringify({ rl: body.rateLimited, calls: net.wpBatchCalls, r: body.results, d: body.deferred }));
   check('الشاملة + 525: صف wp_unavailable_queued لكل variant والحجوزات اترجّعت', dbH.logs.length === 25 && dbH.logs.every(l => l.type === 'wp_unavailable_queued') && [...dbH.state.values()].every(s => s.last_triggered_at === ''), JSON.stringify([...new Set(dbH.logs.map(l => l.type))]));
+}
+
+suite('٢٠. خنق not_linked_yet — صف واحد لكل variant كل ٢٤ ساعة (v3.5.0)');
+{
+  const unlinkedGql = () => new Response(JSON.stringify({ data: { inventoryItem: { variants: { edges: [{ node: {
+    id: 'gid://shopify/ProductVariant/777', sku: 'NL / 1', metafield: null } }] } } } }), { status: 200 });
+  const tA = (t) => ({ 'X-Shopify-Triggered-At': t });
+  net = healthyNet(); net.gql = unlinkedGql;
+  const db = makeDB();
+  await post(PAYLOAD, { db, headers: tA('2026-12-07T10:00:00.000001Z') });
+  check('أول حدث: صف not_linked_yet', db.logs.filter(l => l.type === 'not_linked_yet').length === 1, JSON.stringify(db.logs.map(l => l.type)));
+  await post(PAYLOAD, { db, headers: tA('2026-12-07T10:05:00.000001Z') });
+  await post(PAYLOAD, { db, headers: tA('2026-12-07T10:06:00.000001Z') });
+  check('أحداث تانية لنفس الـ variant خلال ٢٤ ساعة: مفيش صفوف زيادة', db.logs.filter(l => l.type === 'not_linked_yet').length === 1, String(db.logs.length));
+  check('ومفيش نداء لووردبريس', !net.wpBatchCalls);
+  // نفس الـ variant بعد ٢٤ ساعة من آخر صف ⇒ يتسجّل تاني (نرجّع التاريخ المخزّن ٢٥ ساعة لورا)
+  const id = String(INVENTORY_ITEM_ID);
+  db.unlinked.set(id, new Date(Date.now() - 25 * 3600 * 1000).toISOString());
+  await post(PAYLOAD, { db, headers: tA('2026-12-07T10:07:00.000001Z') });
+  check('بعد ٢٤ ساعة من آخر صف: بيتسجّل تاني', db.logs.filter(l => l.type === 'not_linked_yet').length === 2, String(db.logs.length));
+  // variant تاني مستقل
+  await post({ ...PAYLOAD, inventory_item_id: 5555 }, { db, headers: tA('2026-12-07T10:08:00.000001Z') });
+  check('variant تاني: صفه الأول بيتسجّل (الخنق per-variant)', db.logs.filter(l => l.type === 'not_linked_yet').length === 3, String(db.logs.length));
+  // fail-open: لو D1 فشل في الخنق، الصف بيتسجّل (مانفقدش معلومة)
+  const dbF = makeDB(); dbF.hooks.failUnlinked = true;
+  await post(PAYLOAD, { db: dbF, headers: tA('2026-12-07T11:00:00.000001Z') });
+  check('الخنق فشل ⇒ fail-open: الصف اتسجّل', dbF.logs.some(l => l.type === 'not_linked_yet'), JSON.stringify(dbF.logs.map(l => l.type)));
+  // مربوط ⇒ مالوش علاقة بالخنق
+  net = healthyNet();
+  const dbL = makeDB();
+  await post(PAYLOAD, { db: dbL, headers: tA('2026-12-07T12:00:00.000001Z') });
+  check('variant مربوط: بيتزامن عادي والخنق ماتلمسش', dbL.logs.some(l => l.type === 'synced') && dbL.unlinked.size === 0, JSON.stringify(dbL.logs.map(l => l.type)));
+}
+
+suite('٢١. get_retry_queue — بطاقة الواجهة (v3.5.0)');
+{
+  net = healthyNet(); net.wpBatch = () => new Response('', { status: 429 });
+  const db = makeDB();
+  await post(PAYLOAD, { db });
+  const get = (h = { Authorization: 'Bearer worker-secret' }) => worker.fetch(new Request('https://w/?action=get_retry_queue', { headers: h }), { ...ENV, DB: db }, ctx);
+  const j = await (await get()).json();
+  check('العدد + أقدم حدث + الصفوف (sku/كمية/محاولات)', j.ok && j.pending === 1 && j.oldest && j.rows[0]?.quantity === 121 && j.rows[0]?.sku === 'GT1 / White / 43' && j.rows[0]?.attempts === 0, JSON.stringify(j));
+  check('بيعرض الدورة والسقف', j.cron === '15min' && j.maxAttempts === 96 && j.maxAgeHours === 24, JSON.stringify(j));
+  check('بيطلب Bearer', (await get({})).status === 401);
+  const empty = await (await worker.fetch(new Request('https://w/?action=get_retry_queue', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx)).json();
+  check('طابور فاضي ⇒ pending=0 مش خطأ', empty.ok && empty.pending === 0 && empty.rows.length === 0, JSON.stringify(empty));
 }
 
 // ══════════════════════════════════════════════════════
