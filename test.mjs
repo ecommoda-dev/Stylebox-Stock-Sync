@@ -73,6 +73,7 @@ function makeDB() {
         async run() {
           if (/INSERT INTO logs/.test(sql)) {
             logs.push({
+              id: logs.length + 1,
               timestamp: binds[0], tool: binds[1], type: binds[2], employee: binds[3],
               sku: binds[6], delta: binds[8], valueBefore: binds[9], valueAfter: binds[10],
               notes: binds[11], extra: binds[12] ? JSON.parse(binds[12]) : null,
@@ -121,6 +122,16 @@ function makeDB() {
             if (cur && cur.triggered_at === trig) { cur.attempts += 1; cur.last_error = last_error; cur.updated_at = updated_at; return { meta: { changes: 1 } }; }
             return { meta: { changes: 0 } };
           }
+          if (/DELETE FROM logs WHERE tool = \?/.test(sql)) {
+            // نفس شروط الـ SQL: tool مطابق · مش login/logout · id ضمن القايمة (v3.6.0)
+            const [tool, ...ids] = binds;
+            let n = 0;
+            for (let i = logs.length - 1; i >= 0; i--) {
+              const l = logs[i];
+              if (l.tool === tool && !['login', 'logout'].includes(l.type) && ids.includes(l.id)) { logs.splice(i, 1); n++; }
+            }
+            return { meta: { changes: n } };
+          }
           if (/DELETE FROM wp_stock_sync_retry/.test(sql)) {
             const [id, trig] = binds;
             const cur = retry.get(id);
@@ -131,6 +142,7 @@ function makeDB() {
         },
 
         async first() {
+          if (/FROM employees WHERE username = \? AND is_active = 1/.test(sql)) return binds[0] === 'ahmed' ? { ok: 1 } : null;
           if (/FROM wp_stock_sync_retry WHERE inventory_item_id/.test(sql)) return retry.get(binds[0]) || null;
           if (/COUNT\(\*\) AS n, MIN\(first_queued_at\)/.test(sql)) {
             const rows = [...retry.values()];
@@ -626,7 +638,7 @@ suite('١٧. المزامنة الشاملة (bulk_sync_all) — v3.2.0');
   check('diag: فيه فحص endpoint الدفعات وعدّى على 400', dj.checks.some(c => c.label === 'WooCommerce batch endpoint' && c.ok), JSON.stringify(dj.checks.filter(c => /batch/.test(c.label))));
   const cres = await worker.fetch(new Request('https://w/?action=get_config', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx);
   const cj = await cres.json();
-  check('get_config: version=3.5.0 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.5.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
+  check('get_config: version=3.6.0 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.6.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
 }
 
 suite('١٨. مسار الويبهوك v3.3.0 — نداء واحد + طابور إعادة لـ 429 + Cron');
@@ -875,6 +887,39 @@ suite('٢١. get_retry_queue — بطاقة الواجهة (v3.5.0)');
   check('بيطلب Bearer', (await get({})).status === 401);
   const empty = await (await worker.fetch(new Request('https://w/?action=get_retry_queue', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx)).json();
   check('طابور فاضي ⇒ pending=0 مش خطأ', empty.ok && empty.pending === 0 && empty.rows.length === 0, JSON.stringify(empty));
+}
+
+suite('٢٢. delete_logs — مسح المحدد من السجل (v3.6.0)');
+{
+  const mk = () => {
+    const db = makeDB();
+    db.logs.push(
+      { id: 101, tool: 'wp_stock_sync', type: 'synced', sku: 'A' },
+      { id: 102, tool: 'wp_stock_sync', type: 'not_linked_yet', sku: 'B' },
+      { id: 103, tool: 'wp_stock_sync', type: 'login', sku: null },
+      { id: 104, tool: 'stylebox_price_sync', type: 'synced', sku: 'C' },
+    );
+    return db;
+  };
+  const del = (db, body, headers = { Authorization: 'Bearer worker-secret' }, method = 'POST') =>
+    worker.fetch(new Request('https://w/?action=delete_logs', { method, headers, body: method === 'POST' ? JSON.stringify(body) : undefined }), { ...ENV, DB: db }, ctx);
+
+  let db = mk();
+  let r = await del(db, { employee: 'ahmed', mode: 'ids', ids: [101, 102] });
+  let j = await r.json();
+  check('بيمسح المحدد + بيكتب صف تدقيق logs_deleted', j.ok && j.deleted === 2 && db.logs.some(l => l.type === 'logs_deleted' && l.extra?.deleted === 2 && l.extra?.result === 'success'), JSON.stringify(j));
+
+  db = mk();
+  j = await (await del(db, { employee: 'ahmed', mode: 'ids', ids: [103, 104] })).json();
+  check('مابيمسحش login/logout ولا صفوف أداة تانية (حتى لو id صح)', j.ok && j.deleted === 0 && db.logs.some(l => l.id === 103) && db.logs.some(l => l.id === 104), JSON.stringify(j));
+
+  db = mk();
+  check('موظف مش موجود ⇒ 403 ومفيش مسح', (await del(db, { employee: 'nobody', mode: 'ids', ids: [101] })).status === 403 && db.logs.some(l => l.id === 101));
+  check('بدون Bearer ⇒ 401', (await del(db, { employee: 'ahmed', mode: 'ids', ids: [101] }, {})).status === 401);
+  check('GET ⇒ 405', (await del(db, {}, { Authorization: 'Bearer worker-secret' }, 'GET')).status === 405);
+  check('mode غير ids ⇒ 400 (مفيش مسح بالفلتر)', (await del(db, { employee: 'ahmed', mode: 'filter', ids: [101] })).status === 400 && db.logs.some(l => l.id === 101));
+  check('ids فاضية ⇒ 400', (await del(db, { employee: 'ahmed', mode: 'ids', ids: [] })).status === 400);
+  check('أكتر من ٥٠٠ id ⇒ 400', (await del(db, { employee: 'ahmed', mode: 'ids', ids: Array.from({ length: 501 }, (_, i) => i + 1) })).status === 400);
 }
 
 // ══════════════════════════════════════════════════════
