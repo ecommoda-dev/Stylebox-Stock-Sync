@@ -1,19 +1,21 @@
 <div dir="rtl" style="text-align: right;">
 
-# مزامنة استوك Shopify → WooCommerce (`Stylebox-Stock-Sync`)
+# مزامنة المخزون Shopify → WooCommerce (`Stylebox-Stock-Sync`)
 
-![version](https://img.shields.io/badge/version-v3.5.0-blue)
+![version](https://img.shields.io/badge/version-v3.6.0-blue)
 
 **بتعمل إيه:** مستقبِل ويبهوك `inventory_levels/update` من Shopify — بيعمل
 Triple-Check (SKU + GTIN + WordPress Variation Id) وبيحدّث استوك الـ variation
-على `stylebox.online`. والواجهة (تابين): **«📦 مزامنة الاستوك»** — شريط الحالة + **مزامنة شاملة يدوية**
-(`bulk_sync_all`، **جديد v3.2.0**) — و**«📜 سجل العمليات»** (قراءة فقط).
+على `stylebox.online`. والواجهة (تابين): **«📦 مزامنة المخزون»** — شريط الحالة + **مزامنة شاملة يدوية**
+(`bulk_sync_all`، **جديد v3.2.0**) — و**«📜 سجل العمليات»** (+ زرار **🚨 مسح السجلات** — v3.6.0).
 **مين بيستخدمها:** مخزن · إدارة (السجل + المزامنة الشاملة)
-**الإصدار:** Worker `v3.5.0` (`?action=get_config`) · الواجهة `v2.4.0` (شريحة النسخة في الهيدر)
+**الإصدار:** Worker `v3.6.0` (`?action=get_config`) · الواجهة `v2.5.0` (شريحة النسخة في الهيدر)
 
 > 🔴 **العقد اتغيّر 21-11-2026:** الواجهة كانت «قراءة فقط» ومكتوب كده في نافذة «عن الأداة». من v2.2.0
 > فيها **زرار كتابة واحد** (المزامنة الشاملة) بطلب صريح من أحمد — اتوثّق هنا وفي «عن الأداة» **قبل** النشر.
 > أي زرار كتابة تاني = قرار منتج جديد يتوثّق الأول.
+>
+> 🔴 **زرار كتابة تاني (07-12-2026، بطلب أحمر):** «🚨 مسح السجلات» في تاب السجل — بيمسح **الصفوف المحددة بس** من `logs` (مقفول لحد ما يتحدد صف). الـ Worker `delete_logs` (`mode:'ids'` بس، ≤٥٠٠): مقيّد بـ `tool` من الكود، login/logout مستثنيين، الموظف لازم نشط، وكل عملية بتكتب صف تدقيق `logs_deleted`. **مفيش «مسح كل المطابق للفلاتر»** (عكس `Stylebox-Price-Sync` اللي الـ Worker فيه بيدعمه والواجهة لأ).
 
 > 🟢 **الاشتراك اتنقل لـ Webhook Control Center يوم 10-09-2026.** قبل كده كان
 > ويبهوك متعمول من داشبورد شوبيفاي (Settings → Notifications → Webhooks).
@@ -64,6 +66,7 @@ node check-html.mjs  ← الواجهة: بنية الـ CSS والربط في �
 | `?action=get_config` | إصدار الكود المنشور + وجود الأسرار (بالوجود بس) + `bulk.pageSize/wpBatchSize` + `retryQueue` — الاسم القديم `version` لسه شغّال | `Bearer WORKER_SECRET` |
 | `?action=bulk_sync_all` | **(v3.2.0)** صفحة واحدة (٥٠ variant) من المزامنة الشاملة — `cursor` للصفحة الجاية + `employee` للتسجيل. الرد: `ok` · `scanned` · `linked` · `results` (٥ مفردات) · `deferred` · `rateLimited` · `retryAfterSec` · `throttleStatus` · `queryCost` · `hasMore` · `nextCursor` · `done`. لو `rateLimited:true` فـ`nextCursor` = **نفس cursor الصفحة** | `Bearer WORKER_SECRET` |
 | `?action=diag` | فحص ذاتي **بدون كتابة**: الأسرار (أسماء وأطوال) · `LOCATION_ID` · D1 · شوبيفاي OAuth والصلاحيات و`throttleStatus` · **endpoint الدفعات** (`POST variation-stocks` بـ`items:[]` — **400 = شغّال**، `404` = السنيپت لسه ما اتلصقش ⇒ الويبهوك والشاملة الاتنين واقفين) · **طابور الإعادة** (كام حدث مستني). endpoint ووردبريس القديم (`variation-stock/{id}`) اتشال من الفحص — الـ Worker مابقاش بيناديه | `Bearer WORKER_SECRET` |
+| `POST ?action=delete_logs` | **(v3.6.0)** مسح الصفوف المحددة: `{employee, mode:'ids', ids[]}` ← `ok` · `deleted` · `logged`. 400 لأي `mode` غير `ids` | `Bearer WORKER_SECRET` |
 | `?action=get_stats` | شريط الحالة: آخر مزامنة ناجحة · آخر تسليمة ويبهوك · تجميع آخر ٢٤ ساعة | `Bearer WORKER_SECRET` |
 | `check_employee` · `register_pin` · `verify_employee` · `log_logout` · `get_employees` | تسجيل الدخول الموحّد | `Bearer WORKER_SECRET` |
 | `get_logs` · `get_logs_count` · `get_logs_export` | سجل العمليات + التصدير — فلاتر على السيرفر (`types` CSV · `search` · `dateFrom`/`dateTo`)، والتصدير بيرجّع `cap`/`total`/`truncated` | `Bearer WORKER_SECRET` |
@@ -141,6 +144,7 @@ type  : synced · not_linked_yet · sku_mismatch · gtin_mismatch ·
         location_skipped · stale_event_skipped · no_triggered_at_header ·
         empty_payload_bug · hmac_failed · unexpected_error · login · logout ·
         rate_limited · no_stock_change_skipped · quantity_unavailable   ← (٣ جداد v3.2.0 — المزامنة الشاملة)
+        logs_deleted   ← (v3.6.0 — صف تدقيق لكل عملية مسح من الواجهة)
         wp_unavailable_queued   ← (v3.4.0 — الموقع واقع لحظيًا: 52x/5xx/شبكة ⇒ طابور)
 ```
 
@@ -212,6 +216,11 @@ wp_stock_sync_retry (inventory_item_id PK, variation_id, variant_id, sku, quanti
 SELECT inventory_item_id, sku, quantity, attempts, first_queued_at, last_error FROM wp_stock_sync_retry ORDER BY first_queued_at;
 SELECT type, json_extract(extra,'$.origin') AS origin, COUNT(*) AS n, MAX(timestamp) AS last_ts FROM logs WHERE tool = 'wp_stock_sync' AND json_extract(extra,'$.origin') IN ('webhook','retry_queue') GROUP BY type, origin ORDER BY n DESC;
 ```
+
+## 📌 07-12-2026 (جلسة تانية) — Worker v3.6.0 · الواجهة v2.5.0
+
+- **🚨 مسح السجلات** (فوق) + عمود checkbox في جدول السجل · **الاسم المعروض بقى «مزامنة المخزون»** (بدل «مزامنة الاستوك/استوك») في الواجهة والـ README وهذا الملف. ⚠️ **الـ `tool` في D1 فضل `wp_stock_sync`** (اسم الريبو والـ Worker كمان ماتغيّروش) — التغيير عرض بس.
+- **نتيجة تجربة `inventory_levels/update` (Webhook Control Center):** الـ payload مافيهوش metafields، والحارس «مربوط/غير مربوط» **متنفّذ أصلًا هنا**: `lookupVariantByInventoryItem` بنداء GraphQL واحد لكل حدث (`inventoryItem.variants(first:1)` + `custom.wordpress_variation_id`)، و`value` فاضية ⇒ `not_linked_yet` وخروج قبل أي نداء ووردبريس (مع خنق ٢٤ س). أخطاء GraphQL (`errors`/HTTP) بتترمي ⇒ `unexpected_error` + رجوع الحجز = «غير معروف» مش «غير مربوط». **مفيش تعديل مطلوب في الـ Worker ولا في اشتراك الويبهوك.** كاش `inventory_item_id → مربوط/لا` **مش مطلوب** (اقتراح ماتجرّبش، وبيتعارض مع قرار «استعلام لحظي» لأن الـ metafield ممكن تتضاف بعدين).
 
 ## 📌 قرارات 07-12-2026 — Worker v3.5.0 · الواجهة v2.3.0
 
@@ -351,7 +360,7 @@ location_skipped           0   ← صفر متوقّع (موقع واحد) — �
 
 ## الواجهة (اتبنت من أول وجديد — 10-09-2026 · تابين من 21-11-2026)
 
-> **v2.2.0:** الشاشة بقت تابين (`.main-tabs-bar`): «📦 مزامنة الاستوك» (شريط الحالة + شرح + المزامنة الشاملة) و«📜 سجل العمليات»
+> **v2.2.0:** الشاشة بقت تابين (`.main-tabs-bar`): «📦 مزامنة المخزون» (شريط الحالة + شرح + المزامنة الشاملة) و«📜 سجل العمليات»
 > (السجل بيتحمّل lazy أول مرة التاب يتفتح). نافذة تأكيد بتسمّي الأثر قبل الشاملة، قفل نقط التعديل أثناءها (`setUpdateLock`)،
 > والخروج التلقائي مقفول طول ما هي شغّالة. نقطة الاستئناف في الذاكرة بس (refresh بيمسحها — مقصود).
 
@@ -453,7 +462,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 
 | الحاجة | قبل | بعد |
 |---|---|---|
-| مزامنة يدوية | مفيش — الواجهة «قراءة فقط» | `bulk_sync_all` + تاب «مزامنة الاستوك» (نفس تصميم الأسعار) |
+| مزامنة يدوية | مفيش — الواجهة «قراءة فقط» | `bulk_sync_all` + تاب «مزامنة المخزون» (نفس تصميم الأسعار) |
 | نداءات ووردبريس للشاملة | — | endpoint دفعات `variation-stocks` (١ لكل ≤٢٠ بدل ٢ لكل variant) + circuit breaker عند 429 (Step 3.5 قواعد ٤–٧) |
 | صفوف D1 | بلا `extra.result`/`stage` | كلها فيها `result`/`stage` (+ `origin:'bulk_sync'` للشاملة) — Step 5A ④ ⑭ |
 | `log-values.json` | `result:null` لكل القيم | `result`/`stage` مكتوبين + ٣ أنواع جديدة + `logAnchors:["log"]` (الأنكور المحلي في `prepareBulkVariant`) |
@@ -490,7 +499,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 > `ecommoda-constants` v6.0.1: الرقم من بصمة `Stylebox-Price-Sync` (19-11-2026) — ماتقرتش المهارة نفسها في جلسة 21-11، والمفردات (§12) المستخدمة هنا هي نفس اللي في الأسعار.
 > `shopify-webhook-helper` v1.0.0: ماتلمسش مسار الويبهوك في الجولة دي (غير إضافة `result`/`stage` على الصفوف) — الرقم مش متراجع.
 
-آخر مطابقة: 07-12-2026 · `index.js` v3.5.0 · `index.html` v2.4.0
+آخر مطابقة: 07-12-2026 · `index.js` v3.6.0 · `index.html` v2.5.0
 
 🔴 معلّقة:
 - ✅ **سنيپت `variation-stocks` اتلصق وشغّال** (🩺 فحص النظام 30-11-2026: `WooCommerce batch endpoint ✅ — 400 على items فاضية`). ⚠️ **ومن v3.3.0 الويبهوك نفسه بيعتمد عليه** — لو اتشال من الموقع كل حدث بيفشل `unexpected_error` (برسالة بتسمّي الـ endpoint).
@@ -503,6 +512,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 - 🟡 **Build watch paths** (chip لـ`index.js` وchip منفصل لـ`wrangler.toml`) — إعداد في داشبورد Cloudflare مش في الريبو، ماتأكدش منه من الجلسة دي.
 - ✅ **اتقفل 18-11-2026:** «عشر قيم `type` غير مسجّلة في `ecommoda-constants` §7» — البند ده كان قبل `constants` v3.0.0؛ السجل بقى `log-values.json` جنب الكود و`node check-log-values.mjs` بيرجّع exit 0 على كل القيم.
 - ⚠️ **اختبار حي لازم بعد النشر:** 🩺 فحص النظام (جديد) · وبعدها غيّر مخزون variant مربوط وتأكد من صف `synced`. وتذكّر إن `MIN_WORKER_VERSION` بقت `3.1.0` — الواجهة هتعرض ⚠️ لو الـ Worker المنشور أقدم.
+- ⚠️ **اختبار حي بعد نشر v3.6.0:** `get_config` = `3.6.0` · افتح السجل، حدّد صف واحد وامسحه ⇒ صف `logs_deleted` ظهر · تأكد إن الزرار مقفول من غير تحديد.
 
 ## عطل مفتوح: WordPress بيرجّع 404 (من 09-09-2026)
 
@@ -576,6 +586,6 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 - **إعادة تسمية الـ Worker** مؤجَّلة بقرار المشروع (§1 قرار ٦).
 
 
-آخر تحديث: 07-12-2026 — v3.5.0: Cron ١٥ دقيقة + خنق `not_linked_yet` ٢٤ س + شيل السر القديم + كارت الطابور في الواجهة v2.3.0. · 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
+آخر تحديث: 07-12-2026 — v3.6.0: زرار 🚨 مسح السجلات + `delete_logs` + الاسم «مزامنة المخزون». · 07-12-2026 — v3.5.0: Cron ١٥ دقيقة + خنق `not_linked_yet` ٢٤ س + شيل السر القديم + كارت الطابور في الواجهة v2.3.0. · 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
 
 </div>

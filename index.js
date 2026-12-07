@@ -5,7 +5,7 @@
 // §CONSTANTS
 // ══════════════════════════════════════════════════════
 const TOOL_NAME = 'wp_stock_sync';
-const TOOL_VERSION = '3.5.0';
+const TOOL_VERSION = '3.6.0';
 const LOG_EXPORT_MAX = 2000;   // سقف التصدير — بيرجع للواجهة كـ `cap` عشان
                                // تعرف إن الملف اتقص بدل ما تقول «تم ✓» على ناقص
 const API_VERSION = '2026-10';   // اتفحص على Shopify MCP 18-11-2026 — inventoryItem.variants سليم
@@ -73,6 +73,7 @@ const LOG_REGISTRY = {
     'sku_mismatch', 'stale_event_skipped', 'synced', 'unexpected_error',
     'variant_not_found', 'wp_update_failed', 'wp_variation_not_found',
     'rate_limited', 'no_stock_change_skipped', 'quantity_unavailable', 'wp_unavailable_queued',
+    'logs_deleted',
   ]),
 };
 
@@ -394,6 +395,28 @@ function logParamsFrom(url, tool) {
     dateFrom:  url.searchParams.get('dateFrom') || null,
     dateTo:    url.searchParams.get('dateTo')   || null,
   };
+}
+
+// ══════════════════════════════════════════════════════
+// §LOG-DELETE — مسح صفوف السجل المحددة (v3.6.0)
+// ══════════════════════════════════════════════════════
+// 🔴 جدول `logs` **مشترك بين كل أدوات الستاك** — فكل DELETE مقيّد بـ `tool = TOOL_NAME`
+//    من الكود (مش من العميل)، و`login`/`logout` مستثنيين دايمًا. مفيش مسار بيمسح
+//    بدون tool. وضع واحد بس: ids (المحدد) — الواجهة مفيهاش «مسح بالفلتر».
+// ⚠️ مفيش تراجع — كل عملية بتسيب صف تدقيق `logs_deleted` بالعدد والموظف.
+const LOG_DELETE_ID_MAX = 500;   // الصفحة 100 صف، فده هامش أمان
+const LOG_DELETE_CHUNK  = 90;    // حد D1 = 100 bind parameter في الاستعلام الواحد
+
+async function deleteLogsByIds(db, tool, ids) {
+  let deleted = 0;
+  for (let i = 0; i < ids.length; i += LOG_DELETE_CHUNK) {
+    const part = ids.slice(i, i + LOG_DELETE_CHUNK);
+    const res = await db.prepare(
+      `DELETE FROM logs WHERE tool = ? AND type NOT IN ('login','logout') AND id IN (${part.map(() => '?').join(',')})`
+    ).bind(tool, ...part).run();
+    deleted += res.meta?.changes ?? 0;
+  }
+  return deleted;
 }
 
 // ══════════════════════════════════════════════════════
@@ -826,7 +849,7 @@ async function drainRetryQueue(env, now = Date.now()) {
     const p = {
       variantId: row.variant_id, inventoryItemId: row.inventory_item_id, sku: row.sku,
       wordpressVariationId: row.variation_id, quantity: row.quantity, base,
-      syncNote: `تمّت مزامنة الاستوك بنجاح (إعادة من الطابور — المحاولة ${row.attempts + 1})`,
+      syncNote: `تمّت مزامنة المخزون بنجاح (إعادة من الطابور — المحاولة ${row.attempts + 1})`,
       retryLater: false, lastError: null,
       // 429 أو أي خطأ عابر في النداء ⇒ الصف يفضل في الطابور (من غير صف سجل جديد كل دورة)
       log: async (entry) => {
@@ -1107,6 +1130,37 @@ export default {
           total,
           truncated: total > LOG_EXPORT_MAX,
         }, 200, request);
+      }
+
+      // 🔴 مسح السجل — POST بس، mode='ids' بس. الـ Worker بيحمي: tool مقفول من الكود ·
+      //    login/logout مستثنيين · الموظف لازم يكون نشط · سقف LOG_DELETE_ID_MAX.
+      if (action === 'delete_logs') {
+        if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
+        const body = await request.json().catch(() => ({}));
+        const employee = String(body.employee || '').trim();
+        if (!employee) return json({ ok: false, error: 'employee مطلوب' }, 400, request);
+        const emp = await env.DB.prepare('SELECT 1 AS ok FROM employees WHERE username = ? AND is_active = 1')
+          .bind(employee).first();
+        if (!emp) return json({ ok: false, error: 'الموظف غير موجود أو موقوف' }, 403, request);
+        if (body.mode !== 'ids') return json({ ok: false, error: "mode لازم يكون 'ids'" }, 400, request);
+
+        const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(Number))]
+          .filter(n => Number.isInteger(n) && n > 0);
+        if (!ids.length) return json({ ok: false, error: 'ids فاضية' }, 400, request);
+        if (ids.length > LOG_DELETE_ID_MAX)
+          return json({ ok: false, error: `عدد كبير: ${ids.length} — الحد ${LOG_DELETE_ID_MAX}` }, 400, request);
+        const deleted = await deleteLogsByIds(env.DB, TOOL_NAME, ids);
+
+        let logged = true, logError = null;
+        try {
+          await writeLog(env.DB, {
+            tool: TOOL_NAME, type: 'logs_deleted', employee,
+            delta: -deleted,
+            notes: `مسح ${deleted} صف من سجل العمليات`,
+            extra: { result: 'success', stage: 'write', deleted, mode: 'ids', requested: ids.length },
+          });
+        } catch (e) { logged = false; logError = e.message; }
+        return json({ ok: true, deleted, remaining: 0, logged, ...(logError ? { logError } : {}) }, 200, request);
       }
 
       // ─── §STATS ───────────────────────────────────────────
@@ -1393,7 +1447,7 @@ async function processInventoryWebhook(env, payload, meta) {
         origin: 'webhook', ...source, inventoryItemId, variantId: variant.variantId,
         wordpressVariationId: variant.wordpressVariationId, locationId,
       },
-      syncNote: () => `تمّت مزامنة الاستوك بنجاح (${Date.now() - startedAt}ms)`,
+      syncNote: () => `تمّت مزامنة المخزون بنجاح (${Date.now() - startedAt}ms)`,
       deferred: false, deferNote: null, retryAfterSec: null, deferType: null, httpStatus: null,
       log: async (entry) => {
         if (entry.type === 'rate_limited' || entry.type === 'wp_unavailable_queued') {   // flushStockBatch بلّغ بـ 429 أو 52x — القرار (طابور/فشل) هنا تحت
@@ -1675,7 +1729,7 @@ async function applyStockBatchResult(p, item) {
         delta: old !== null ? p.quantity - old : null,
         valueBefore: old,
         valueAfter: p.quantity,
-        notes: (typeof p.syncNote === 'function' ? p.syncNote() : p.syncNote) || 'تمّت مزامنة الاستوك بنجاح (مزامنة شاملة)',
+        notes: (typeof p.syncNote === 'function' ? p.syncNote() : p.syncNote) || 'تمّت مزامنة المخزون بنجاح (مزامنة شاملة)',
         extra: { result: 'success', stage: 'write', ...p.base, wcResult: item },
       });
       // الكتابة تمّت بس السجل فشل — الواجهة لازم تعرف الفرق
