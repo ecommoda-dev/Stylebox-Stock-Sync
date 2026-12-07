@@ -5,22 +5,18 @@
 // §CONSTANTS
 // ══════════════════════════════════════════════════════
 const TOOL_NAME = 'wp_stock_sync';
-const TOOL_VERSION = '3.4.0';
+const TOOL_VERSION = '3.5.0';
 const LOG_EXPORT_MAX = 2000;   // سقف التصدير — بيرجع للواجهة كـ `cap` عشان
                                // تعرف إن الملف اتقص بدل ما تقول «تم ✓» على ناقص
 const API_VERSION = '2026-10';   // اتفحص على Shopify MCP 18-11-2026 — inventoryItem.variants سليم
 
 // الاشتراك اتنقل من ويبهوك داشبورد شوبيفاي (Settings → Notifications) إلى
 // Webhook Control Center (webhookSubscriptionCreate عبر الـ API) — 10-09-2026.
-// التبعة الوحيدة اللي بتوقف الأداة لو اتنسيت: **السر اللي بيوقّع الويبهوك
-// بيتغيّر**. اشتراك الداشبورد كان بيتوقّع بـ store-level secret
-// (SHOPIFY_WEBHOOK_SECRET)، والاشتراك المعمول بالـ API بيتوقّع بسر التطبيق
-// نفسه (CLIENT_SECRET). التحقق تحت بيقبل الاتنين أثناء فترة النقل بس —
-// راجع §WEBHOOK::verify وخطوات إسقاط القديم في CLAUDE.md.
-// الترتيب مهم: الجديد الأول. أول ما السجل يبقى كله signedWith=CLIENT_SECRET
-// لمدة يوم كامل، يتشال 'SHOPIFY_WEBHOOK_SECRET' من الليستة دي ويتحذف السر
-// من الداشبورد — راجع «إسقاط السر القديم» في CLAUDE.md.
-const WEBHOOK_SECRET_VARS = ['CLIENT_SECRET', 'SHOPIFY_WEBHOOK_SECRET'];
+// الاشتراك المعمول بالـ API بيتوقّع بسر التطبيق نفسه (CLIENT_SECRET).
+// ✅ v3.5.0 (07-12-2026): السر القديم SHOPIFY_WEBHOOK_SECRET اتشال من الكود بعد ما D1 أثبت إن
+//    كل التسليمات (٥٬٧٣٧ في آخر ٣٠ يوم) signedWith=CLIENT_SECRET وصفر بالقديم.
+//    🔴 غياب/تغيّر CLIENT_SECRET = كل تسليمة 401 والاستوك واقف.
+const WEBHOOK_SECRET_VARS = ['CLIENT_SECRET'];
 
 // ─── §CONSTANTS::bulk — المزامنة الشاملة (v3.2.0) ───
 // سلسلة السقوف التلاتة — التلاتة مع بعض، ولا واحد يتغيّر لوحده
@@ -48,12 +44,12 @@ const RATE_LIMIT_DEFAULT_RETRY_SEC = 120;  // لو Retry-After غايب: الن�
 
 // ─── §CONSTANTS::retryQueue — طابور إعادة الويبهوك (v3.3.0) ───
 // الويبهوك اللي اتّرفض بـ 429 (سقف الاستضافة) كان بيضيع: شوبيفاي مابتعيدش بعد الـ 200.
-// دلوقتي بيتحفظ في جدول wp_stock_sync_retry، والـ Cron (كل ساعة — wrangler.toml [triggers])
+// دلوقتي بيتحفظ في جدول wp_stock_sync_retry، والـ Cron (كل ١٥ دقيقة — wrangler.toml [triggers])
 // بيفرّغه بنداء دفعات واحد (≤ RETRY_QUEUE_BATCH). ممنوع setTimeout/retry جوّه waitUntil:
 // كل نداء زيادة وقت الضغط بيزوّد الـ 429 على النافذة المشتركة.
 const RETRY_QUEUE_BATCH  = WP_BATCH_SIZE;          // أقصى عدد بيتفرّغ في الدورة = نداء ووردبريس واحد
 const RETRY_MAX_AGE_MS   = 24 * 60 * 60 * 1000;    // بعد ٢٤ ساعة الحدث بيتسجّل فشل نهائي ويتشال
-const RETRY_MAX_ATTEMPTS = 24;                     // ≈ ٢٤ دورة (كل ساعة)
+const RETRY_MAX_ATTEMPTS = 96;                     // ≈ ٩٦ دورة × ١٥ دقيقة = ٢٤ ساعة (كان ٢٤ لما الـ Cron كان كل ساعة)
 
 // ─── §CONSTANTS::wpUnavailable (v3.4.0 · حادث 525 يوم 01-12-2026) ───
 // الموقع واقع/عنده مشكلة SSL مع Cloudflare لحظيًا (520–526 · 502–504 · فشل شبكة · timeout) = عطل **عابر**
@@ -194,9 +190,8 @@ async function verifyShopifyHmac(secret, rawBody, hmacHeader) {
 }
 
 // ── §HELPERS::verifyShopifyHmacAny ──
-// بيجرّب أسرار §CONSTANTS بالترتيب وبيرجّع اسم السر اللي طابق — الاسم ده
-// بيتسجّل في D1 مع كل تسليمة، وهو الدليل الوحيد على إن النقل خلص فعليًا:
-// أول ما كل الصفوف تبقى CLIENT_SECRET، الاشتراك القديم مات ويُحذف السر القديم.
+// بيجرّب أسرار §CONSTANTS وبيرجّع اسم السر اللي طابق (بيتسجّل في D1 مع كل تسليمة).
+// دلوقتي ليستة من سر واحد (CLIENT_SECRET) — الدالة فضلت عشان لو احتجنا تدوير سر تاني.
 async function verifyShopifyHmacAny(env, rawBody, hmacHeader) {
   for (const name of WEBHOOK_SECRET_VARS) {
     if (!env[name]) continue;
@@ -676,12 +671,56 @@ async function releaseClaim(db, inventoryItemId, triggeredAt, previousTriggeredA
 }
 
 // ══════════════════════════════════════════════════════
+// §NOT-LINKED-THROTTLE (v3.5.0) — صف not_linked_yet واحد لكل variant كل ٢٤ ساعة
+// ══════════════════════════════════════════════════════
+// ليه: ~٢٬٧٠٠ صف/شهر (٥٦٩ variant مختلف بس) بتغرق السجل — الصف التاني لنفس الـ variant في نفس اليوم
+// مابيضيفش معلومة. القرار: مرة كل ٢٤ ساعة من **آخر صف اتسجّل** (مش يوم تقويمي).
+// المكان: عمود last_unlinked_logged_at في wp_stock_sync_state (نفس المفتاح inventory_item_id) —
+// ذرّي (INSERT .. ON CONFLICT .. WHERE) فتسليمتين متزامنتين مايسجّلوش صفّين. الكاش في الذاكرة
+// ماينفعش: كل isolate ليه ذاكرته وبتتمسح مع أي نشر.
+// الجدول اتعمل يدويًا في D1 من قبل، فالعمود بيتضاف تلقائيًا مرة لكل isolate (PRAGMA ثم ALTER).
+// 🔴 أي فشل هنا = **نسجّل الصف** (fail-open) — الخنق تحسين، مش سبب نفقد معلومة.
+const NOT_LINKED_LOG_INTERVAL_MS = 24 * 60 * 60 * 1000;
+let unlinkedColumnReady = false;
+
+async function ensureUnlinkedColumn(db) {
+  if (unlinkedColumnReady) return;
+  const { results } = await db.prepare('PRAGMA table_info(wp_stock_sync_state)').all();
+  if (!(results || []).some((c) => c.name === 'last_unlinked_logged_at')) {
+    await db.prepare('ALTER TABLE wp_stock_sync_state ADD COLUMN last_unlinked_logged_at TEXT').run()
+      .catch(async (e) => {   // سباق: isolate تاني ضافه في نفس اللحظة
+        if (!/duplicate column/i.test(String(e?.message || e))) throw e;
+      });
+  }
+  unlinkedColumnReady = true;
+}
+
+// true = سجّل الصف الدلوقتي (وحجزنا الفترة) · false = اتسجّل خلال آخر ٢٤ ساعة، اتخطّى
+async function shouldLogNotLinked(db, inventoryItemId, now = Date.now()) {
+  try {
+    await ensureUnlinkedColumn(db);
+    const iso = new Date(now).toISOString();
+    const cutoff = new Date(now - NOT_LINKED_LOG_INTERVAL_MS).toISOString();
+    const res = await db.prepare(`
+      INSERT INTO wp_stock_sync_state (inventory_item_id, last_triggered_at, updated_at, last_unlinked_logged_at)
+      VALUES (?, '', ?, ?)
+      ON CONFLICT(inventory_item_id) DO UPDATE SET last_unlinked_logged_at = excluded.last_unlinked_logged_at
+      WHERE wp_stock_sync_state.last_unlinked_logged_at IS NULL
+         OR wp_stock_sync_state.last_unlinked_logged_at < ?
+    `).bind(inventoryItemId, iso, iso, cutoff).run();
+    return (res.meta?.changes ?? 0) > 0;
+  } catch {
+    return true;
+  }
+}
+
+// ══════════════════════════════════════════════════════
 // §RETRY-QUEUE — طابور إعادة الويبهوك المرفوض بـ 429 (v3.3.0)
 // ══════════════════════════════════════════════════════
 // ليه: ووردبريس بيرفض بـ 429 (سقف الاستضافة المشترك ≈ ٣٠ نداء/دقيقة) في لحظات الضغط، وشوبيفاي
 // مابتعيدش التسليمة بعد الـ 200 — فالاستوك كان بيفضل قديم لحد ما الـ variant يتحرّك تاني.
 // إزاي: الحدث المرفوض بيتحفظ هنا (صف واحد لكل inventory_item_id — الأحدث بيكسب)، والـ Cron
-// (كل ساعة) بيبعت اللي متراكم **بنداء دفعات واحد**. الصف بيتمسح لما ياخد نتيجة نهائية.
+// (كل ١٥ دقيقة) بيبعت اللي متراكم **بنداء دفعات واحد**. الصف بيتمسح لما ياخد نتيجة نهائية.
 //
 // الجدول بيتعمل تلقائيًا (CREATE TABLE IF NOT EXISTS مرة لكل isolate) — ولو حبيت تعمله بإيدك:
 // CREATE TABLE IF NOT EXISTS wp_stock_sync_retry (inventory_item_id TEXT PRIMARY KEY, variation_id TEXT NOT NULL, variant_id TEXT NOT NULL, sku TEXT, quantity INTEGER NOT NULL, triggered_at TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, first_queued_at TEXT NOT NULL, last_error TEXT, source TEXT, updated_at TEXT NOT NULL);
@@ -789,7 +828,7 @@ async function drainRetryQueue(env, now = Date.now()) {
       wordpressVariationId: row.variation_id, quantity: row.quantity, base,
       syncNote: `تمّت مزامنة الاستوك بنجاح (إعادة من الطابور — المحاولة ${row.attempts + 1})`,
       retryLater: false, lastError: null,
-      // 429 أو أي خطأ عابر في النداء ⇒ الصف يفضل في الطابور (من غير صف سجل جديد كل ساعة)
+      // 429 أو أي خطأ عابر في النداء ⇒ الصف يفضل في الطابور (من غير صف سجل جديد كل دورة)
       log: async (entry) => {
         if (entry.type === 'rate_limited' || entry.type === 'wp_unavailable_queued' || entry.type === 'unexpected_error') {
           p.retryLater = true; p.lastError = entry.notes || entry.type; return true;
@@ -818,6 +857,25 @@ async function drainRetryQueue(env, now = Date.now()) {
     }
   }
   return stats;
+}
+
+// للواجهة (بطاقة «طابور الإعادة») — قراءة فقط. الجدول بيتعمل تلقائيًا لو لسه مش موجود.
+async function getRetryQueueStatus(db, limit = 20) {
+  await ensureRetryTable(db);
+  const agg = await db.prepare(
+    'SELECT COUNT(*) AS n, MIN(first_queued_at) AS oldest FROM wp_stock_sync_retry'
+  ).first();
+  const { results } = await db.prepare(
+    'SELECT inventory_item_id, variation_id, variant_id, sku, quantity, attempts, first_queued_at, last_error FROM wp_stock_sync_retry ORDER BY first_queued_at ASC LIMIT ?'
+  ).bind(limit).all();
+  return {
+    pending: agg?.n ?? 0,
+    oldest: agg?.oldest ?? null,
+    cron: '15min',
+    maxAttempts: RETRY_MAX_ATTEMPTS,
+    maxAgeHours: RETRY_MAX_AGE_MS / 3600000,
+    rows: results || [],
+  };
 }
 
 // ══════════════════════════════════════════════════════
@@ -952,7 +1010,7 @@ export default {
           await ensureRetryTable(env.DB);
           const r = await env.DB.prepare('SELECT COUNT(*) AS n, MIN(first_queued_at) AS oldest FROM wp_stock_sync_retry').first();
           add(true, 'D1 retry queue', r?.n
-            ? `${r.n} حدث مستني الإعادة (أقدمهم من ${r.oldest}) — الـ Cron بيفرّغهم كل ساعة`
+            ? `${r.n} حدث مستني الإعادة (أقدمهم من ${r.oldest}) — الـ Cron بيفرّغهم كل ١٥ دقيقة`
             : 'فاضي — مفيش أحداث متأجّلة');
         } catch (e) { add(false, 'D1 retry queue', `فشل: ${e.message} — الويبهوك المرفوض بـ 429 هيضيع`); }
 
@@ -979,6 +1037,13 @@ export default {
       // الجديد اتنشر فعلاً. الـ endpoint ده هو الإثبات: بيرجّع رقم إصدار
       // الكود اللي شغّال دلوقتي + هل الأسرار موجودة (بالوجود بس، من غير
       // أي قيمة) — يعني «السر ناقص» بقى مقروء من غير ما ننتظر تسليمة تفشل.
+      // ─── §RETRY-QUEUE-ENDPOINT (v3.5.0) ──────────────────
+      // قراءة فقط — الواجهة بتعرض الأحداث المستنية الإعادة (بطاقة في تاب المزامنة).
+      if (action === 'get_retry_queue') {
+        const q = await getRetryQueueStatus(env.DB, 20);
+        return json({ ok: true, ...q }, 200, request);
+      }
+
       if (action === 'get_config' || action === 'version') {
         return json({
           ok: true,
@@ -987,7 +1052,7 @@ export default {
           logExportMax: LOG_EXPORT_MAX,
           apiVersion: API_VERSION,
           bulk: { pageSize: BULK_SYNC_PAGE_SIZE, wpBatchSize: WP_BATCH_SIZE },
-          retryQueue: { cron: 'hourly', batch: RETRY_QUEUE_BATCH, maxAgeHours: RETRY_MAX_AGE_MS / 3600000 },
+          retryQueue: { cron: '15min', batch: RETRY_QUEUE_BATCH, maxAttempts: RETRY_MAX_ATTEMPTS, maxAgeHours: RETRY_MAX_AGE_MS / 3600000 },
           webhookPath: '/webhook',
           env: {
             LOCATION_ID: env.LOCATION_ID || null,
@@ -997,7 +1062,6 @@ export default {
               CLIENT_ID: !!env.CLIENT_ID,
               CLIENT_SECRET: !!env.CLIENT_SECRET,
               WP_SYNC_SECRET: !!env.WP_SYNC_SECRET,
-              SHOPIFY_WEBHOOK_SECRET: !!env.SHOPIFY_WEBHOOK_SECRET, // قديم — المفروض يختفي بعد النقل
             },
           },
         }, 200, request);
@@ -1103,7 +1167,7 @@ export default {
     }
   },
 
-  // ── §CRON — تفريغ طابور الإعادة (كل ساعة — wrangler.toml [triggers]) ──
+  // ── §CRON — تفريغ طابور الإعادة (كل ١٥ دقيقة — wrangler.toml [triggers]) ──
   // الطابور فاضي = SELECT واحد وخروج. اللي فيه بيتبعت بنداء دفعات واحد (≤ RETRY_QUEUE_BATCH).
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
@@ -1152,7 +1216,7 @@ async function handleShopifyWebhook(request, env, ctx) {
     ctx.waitUntil(writeLog(env.DB, {
       tool: TOOL_NAME,
       type: 'hmac_failed',
-      notes: 'فشل التحقق من HMAC — جرّبنا CLIENT_SECRET والقديم SHOPIFY_WEBHOOK_SECRET والاتنين ما طابقوش',
+      notes: 'فشل التحقق من HMAC — CLIENT_SECRET ما طابقش — تأكد إن الاشتراك معمول من Webhook Control Center',
       extra: {
         result: 'error', stage: 'lookup', webhookId, eventId, topic, triggeredAt,
         hmacHeaderPresent: !!hmacHeader,
@@ -1304,6 +1368,8 @@ async function processInventoryWebhook(env, payload, meta) {
     }
 
     if (!variant.wordpressVariationId) {
+      // §NOT-LINKED-THROTTLE — صف واحد لكل variant كل ٢٤ ساعة (الباقي اتخطّى بلا صف)
+      if (!(await shouldLogNotLinked(env.DB, inventoryItemId))) return;
       await writeLog(env.DB, {
         tool: TOOL_NAME,
         type: 'not_linked_yet',
@@ -1361,8 +1427,8 @@ async function processInventoryWebhook(env, payload, meta) {
         await safeWriteLog(env.DB, {
           tool: TOOL_NAME, type: unavail ? 'wp_unavailable_queued' : 'rate_limited', sku: variant.sku, valueAfter: available,
           notes: unavail
-            ? `الموقع مش متاح لحظيًا (${p.httpStatus ? 'HTTP ' + p.httpStatus : 'شبكة/timeout'}) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ساعة)`
-            : 'WordPress رفض بسبب سقف الاستضافة (429) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ساعة)',
+            ? `الموقع مش متاح لحظيًا (${p.httpStatus ? 'HTTP ' + p.httpStatus : 'شبكة/timeout'}) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ١٥ دقيقة)`
+            : 'WordPress رفض بسبب سقف الاستضافة (429) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ١٥ دقيقة)',
           extra: { result: 'warning', stage: 'write', ...p.base, retryAfterSec: p.retryAfterSec, httpStatus: p.httpStatus, queued: true, claimKept: !!claimedTriggeredAt },
         });
         if (q.replaced) {

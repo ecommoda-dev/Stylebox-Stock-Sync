@@ -2,14 +2,14 @@
 
 # مزامنة استوك Shopify → WooCommerce (`Stylebox-Stock-Sync`)
 
-![version](https://img.shields.io/badge/version-v3.4.0-blue)
+![version](https://img.shields.io/badge/version-v3.5.0-blue)
 
 **بتعمل إيه:** مستقبِل ويبهوك `inventory_levels/update` من Shopify — بيعمل
 Triple-Check (SKU + GTIN + WordPress Variation Id) وبيحدّث استوك الـ variation
 على `stylebox.online`. والواجهة (تابين): **«📦 مزامنة الاستوك»** — شريط الحالة + **مزامنة شاملة يدوية**
 (`bulk_sync_all`، **جديد v3.2.0**) — و**«📜 سجل العمليات»** (قراءة فقط).
 **مين بيستخدمها:** مخزن · إدارة (السجل + المزامنة الشاملة)
-**الإصدار:** Worker `v3.4.0` (`?action=get_config`) · الواجهة `v2.2.2` (شريحة النسخة في الهيدر)
+**الإصدار:** Worker `v3.5.0` (`?action=get_config`) · الواجهة `v2.3.0` (شريحة النسخة في الهيدر)
 
 > 🔴 **العقد اتغيّر 21-11-2026:** الواجهة كانت «قراءة فقط» ومكتوب كده في نافذة «عن الأداة». من v2.2.0
 > فيها **زرار كتابة واحد** (المزامنة الشاملة) بطلب صريح من أحمد — اتوثّق هنا وفي «عن الأداة» **قبل** النشر.
@@ -212,6 +212,21 @@ wp_stock_sync_retry (inventory_item_id PK, variation_id, variant_id, sku, quanti
 SELECT inventory_item_id, sku, quantity, attempts, first_queued_at, last_error FROM wp_stock_sync_retry ORDER BY first_queued_at;
 SELECT type, json_extract(extra,'$.origin') AS origin, COUNT(*) AS n, MAX(timestamp) AS last_ts FROM logs WHERE tool = 'wp_stock_sync' AND json_extract(extra,'$.origin') IN ('webhook','retry_queue') GROUP BY type, origin ORDER BY n DESC;
 ```
+
+## 📌 قرارات 07-12-2026 — Worker v3.5.0 · الواجهة v2.3.0
+
+| القرار | التفاصيل |
+|---|---|
+| **Cron كل ١٥ دقيقة** | `*/15 * * * *` (كان كل ساعة). الطابور الفاضي = `SELECT` واحد بلا نداء ووردبريس. الخوف من الضغط اتحسم: الدفعة ≤٢٠ بنداء واحد، والـ Cron في Price-Sync متزحزح (`7-59/15`) عشان الاتنين ماينفّذوش في نفس الدقيقة على نافذة الـ 429 المشتركة. |
+| **سقف الإعادة** | `RETRY_MAX_ATTEMPTS = 96` (= ٢٤ ساعة × ٤) أو ٢٤ ساعة ⇒ `wp_update_failed` نهائي. |
+| **خنق `not_linked_yet`** | صف واحد لكل variant كل **٢٤ ساعة من آخر مرة اتسجّل فيها**. العمود `last_unlinked_logged_at` في `wp_stock_sync_state` (بيتضاف تلقائيًا بـ `ALTER TABLE` أول مرة) — مش جدول جديد ولا كاش ذاكرة. fail-open: لو الفحص فشل بيتسجّل عادي. ⚠️ التوفير المقدّر ~٢٨٪ بس (٢٤ ساعة)؛ أسبوعي كان هيوفّر ~٦٠٪. |
+| **السر القديم اتشال من الكود** | `WEBHOOK_SECRET_VARS = ['CLIENT_SECRET']`. القياس قبل الشيل: ٥٬٧٣٧ تسليمة `CLIENT_SECRET` و٠ بالقديم في ٣٠ يوم. 🔴 **باقي على أحمد:** يحذف `SHOPIFY_WEBHOOK_SECRET` من Cloudflare → Settings → Variables and Secrets. |
+| **الواجهة** | كارت «⏳ طابور الإعادة» (قراءة فقط) من `?action=get_retry_queue`. `MIN_WORKER_VERSION = 3.5.0`. |
+| **مرفوض** | Worker بوابة موحّد لووردبريس ("ارفض ده خالص") — كل أداة بتنادي ووردبريس بنفسها. |
+| **مؤجّل بقرار** | توحيد هيدر السر على `X-EcomModa-Secret` (Price بيستخدم `X-Sync-Header-Secret`) · سياسة الاستوك السالب · مصالحة دورية · البحث عن مصدر حركة الـ 429 المجهولة. |
+| **تجربة موثّقة** | `inventory_levels/update` مافيهوش metafields (اتأكد عمليًا من `test_received_webhooks`). صندوق «Metafields (query مباشر)» في Webhook Control Center مضلّل ومااتصلّحش — الإصلاح والتجربة المقترحة في ملف منفصل لجلسة تانية. |
+
+الكود الميت: كل مواضع «كل ساعة» اتحدّثت لـ «كل ١٥ دقيقة». قسم «إسقاط السر القديم» فوق **اتنفّذ في الكود** (الخطوة ١)؛ الخطوتين ٢ و٣ (الداشبورد) على أحمد.
 
 ## 🔁 المزامنة الشاملة (v3.2.0 · 21-11-2026)
 
@@ -475,7 +490,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 > `ecommoda-constants` v6.0.1: الرقم من بصمة `Stylebox-Price-Sync` (19-11-2026) — ماتقرتش المهارة نفسها في جلسة 21-11، والمفردات (§12) المستخدمة هنا هي نفس اللي في الأسعار.
 > `shopify-webhook-helper` v1.0.0: ماتلمسش مسار الويبهوك في الجولة دي (غير إضافة `result`/`stage` على الصفوف) — الرقم مش متراجع.
 
-آخر مطابقة: 02-12-2026 · `index.js` v3.4.0 · `index.html` v2.2.2
+آخر مطابقة: 07-12-2026 · `index.js` v3.5.0 · `index.html` v2.3.0
 
 🔴 معلّقة:
 - ✅ **سنيپت `variation-stocks` اتلصق وشغّال** (🩺 فحص النظام 30-11-2026: `WooCommerce batch endpoint ✅ — 400 على items فاضية`). ⚠️ **ومن v3.3.0 الويبهوك نفسه بيعتمد عليه** — لو اتشال من الموقع كل حدث بيفشل `unexpected_error` (برسالة بتسمّي الـ endpoint).
@@ -561,6 +576,6 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 - **إعادة تسمية الـ Worker** مؤجَّلة بقرار المشروع (§1 قرار ٦).
 
 
-آخر تحديث: 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
+آخر تحديث: 07-12-2026 — v3.5.0: Cron ١٥ دقيقة + خنق `not_linked_yet` ٢٤ س + شيل السر القديم + كارت الطابور في الواجهة v2.3.0. · 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
 
 </div>
