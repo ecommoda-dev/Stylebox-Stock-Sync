@@ -5,7 +5,7 @@
 // §CONSTANTS
 // ══════════════════════════════════════════════════════
 const TOOL_NAME = 'wp_stock_sync';
-const TOOL_VERSION = '3.6.0';
+const TOOL_VERSION = '3.7.1';
 const LOG_EXPORT_MAX = 2000;   // سقف التصدير — بيرجع للواجهة كـ `cap` عشان
                                // تعرف إن الملف اتقص بدل ما تقول «تم ✓» على ناقص
 const API_VERSION = '2026-10';   // اتفحص على Shopify MCP 18-11-2026 — inventoryItem.variants سليم
@@ -59,6 +59,15 @@ const RETRY_MAX_ATTEMPTS = 96;                     // ≈ ٩٦ دورة × ١٥ 
 const WP_UNAVAILABLE_STATUSES = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525, 526]);
 const WP_FETCH_TIMEOUT_MS = 25000;   // أطول من الـ ٨–١٢ ث المعتادة، وأقصر من حد waitUntil
 
+// ─── §CONSTANTS::productWebhook (v3.7.0 · 08-12-2026) ───
+// الويبهوك بقى `products/update` (زي Price-Sync) بدل `inventory_levels/update`. الـ payload فيه المنتج كله
+// بكل variants، والكمية `variants[].inventory_quantity` = **available مجموع كل المواقع** (مفيش location_id).
+// المتجر عنده موقع واحد (Shop location = LOCATION_ID) — لو اتفتح موقع تاني 🩺 فحص النظام بيحذّر.
+// مفاتيح حالة المنتج (مش variant) في wp_stock_sync_state بتبدأ بالبادئة دي: `product:<shopify product id>`.
+const PRODUCT_KEY_PREFIX = 'product:';
+const WP_PRODUCT_STATUS_ROUTE = 'product-status';
+const WP_PRODUCT_STATUS_BATCH = 20;                 // حد السنيپت في النداء الواحد   // ecommoda/v1/product-status — wordpress/product-status-snippet.php
+
 // ════════════════════════════════════════════════════════════
 // §LOG-REG — الحارس الديناميكي لقيم اللوج (الطبقة ٥)
 // ════════════════════════════════════════════════════════════
@@ -73,7 +82,7 @@ const LOG_REGISTRY = {
     'sku_mismatch', 'stale_event_skipped', 'synced', 'unexpected_error',
     'variant_not_found', 'wp_update_failed', 'wp_variation_not_found',
     'rate_limited', 'no_stock_change_skipped', 'quantity_unavailable', 'wp_unavailable_queued',
-    'logs_deleted',
+    'logs_deleted', 'product_drafted', 'product_draft_skipped',
   ]),
 };
 
@@ -216,6 +225,29 @@ function toQuantity(v) {
     return Number.isFinite(n) ? n : null;
   }
   return null;
+}
+
+// ── §HELPERS::payload (v3.7.0) — قراءة payload ويبهوك المنتج ──
+// الـ id الرقمي من `id` أو من آخر جزء في admin_graphql_api_id (includeFields في الاشتراك بتحتفظ بالتاني).
+function payloadId(obj) {
+  if (obj && obj.id !== undefined && obj.id !== null && /^\d+$/.test(String(obj.id))) return String(obj.id);
+  const m = String(obj?.admin_graphql_api_id || '').match(/\/(\d+)$/);
+  return m ? m[1] : null;
+}
+
+// metafield من مصفوفة payload (namespace/key/value). ⚠️ القيمة في REST payload بتيجي **رقم** (14018) مش نص
+// زي GraphQL — فالمقارنة والتحويل لازم يقبلوا الاتنين. بيرجّع null لو غايبة أو فاضية.
+function payloadMetafield(arr, namespace, key) {
+  if (!Array.isArray(arr)) return null;
+  const mf = arr.find((m) => m && m.namespace === namespace && m.key === key);
+  if (!mf || mf.value === undefined || mf.value === null || String(mf.value).trim() === '') return null;
+  return mf.value;
+}
+
+// رقم صحيح موجب أو null (رقم أو نص أرقام بس) — مفيش تحويل صامت لصفر/NaN.
+function toPositiveInt(v) {
+  const n = typeof v === 'number' ? v : (typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v.trim()) : NaN);
+  return Number.isInteger(n) && n > 0 ? n : null;
 }
 
 // ── §HELPERS::normalizeTriggeredAt ──
@@ -529,35 +561,8 @@ async function shopifyGQL(env, query, variables = {}, { retryOn401 = true, throt
   return data.data;
 }
 
-// ── §SHOPIFY::lookupVariantByInventoryItem ──
-// استعلام لحظي واحد — بلا cache دائم — بيرجع variant_id + sku + قيمة
-// الـ metafield wordpress_variation_id (لو موجودة). مفيش تخزين محلي
-// لأن الـ metafield ممكن تتضاف لاحقاً وعايزين نشوف أحدث قيمة كل مرة.
-async function lookupVariantByInventoryItem(env, inventoryItemId) {
-  const QUERY = `
-    query GetVariantByInventoryItem($id: ID!) {
-      inventoryItem(id: $id) {
-        variants(first: 1) {
-          edges { node {
-            id
-            sku
-            metafield(namespace: "custom", key: "wordpress_variation_id") { value }
-          }}
-        }
-      }
-    }`;
-  const gid = `gid://shopify/InventoryItem/${inventoryItemId}`;
-  const data = await shopifyGQL(env, QUERY, { id: gid });
-  const edge = data?.inventoryItem?.variants?.edges?.[0];
-  if (!edge) return null;
-
-  const node = edge.node;
-  return {
-    variantId: node.id.replace('gid://shopify/ProductVariant/', ''),
-    sku: node.sku,
-    wordpressVariationId: node.metafield?.value ? parseInt(node.metafield.value, 10) : null,
-  };
-}
+// ℹ️ v3.7.0: `lookupVariantByInventoryItem` (نداء GraphQL لكل حدث) اتشالت — payload `products/update`
+//    فيه الـ sku و variant id و inventory_item_id و wordpress_variation_id والكمية، فمفيش lookup خالص.
 
 // ══════════════════════════════════════════════════════
 // §WOOCOMMERCE
@@ -591,11 +596,13 @@ class WpUnavailableError extends Error {
   }
 }
 
-async function wcBatchUpdateStock(env, items) {
+// نداء دفعات واحد لأي route من routes الدفعات (variation-stocks · product-status): نفس معالجة الأخطاء بالحرف
+// (429 فاضي → RateLimitError · 52x/5xx/شبكة/timeout → WpUnavailableError · غير كده = خطأ عادي بيتسجّل).
+async function wpBatchPost(env, route, items, snippetFile) {
   let res, text;
   try {
     res = await fetch(
-      `${String(env.WP_BASE_URL).replace(/\/$/, '')}/wp-json/ecommoda/v1/variation-stocks`,
+      `${String(env.WP_BASE_URL).replace(/\/$/, '')}/wp-json/ecommoda/v1/${route}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-EcomModa-Secret': env.WP_SYNC_SECRET },
@@ -621,7 +628,7 @@ async function wcBatchUpdateStock(env, items) {
     let code = '';
     try { code = (JSON.parse(text) || {}).code || ''; } catch { /* مش JSON */ }
     if (code === 'rest_no_route' || code === 'rest_not_found') {
-      throw new Error('endpoint الدفعات (variation-stocks) مش موجود على WordPress — السنيپت لسه ما اتلصقش (wordpress/variation-stocks-snippet.php)');
+      throw new Error(`endpoint الدفعات (${route}) مش موجود على WordPress — السنيپت لسه ما اتلصقش (wordpress/${snippetFile})`);
     }
   }
   if (!res.ok) throw new Error(`WP batch failed: ${res.status} ${text.slice(0, 300)}`);
@@ -631,6 +638,17 @@ async function wcBatchUpdateStock(env, items) {
   if (!body || !Array.isArray(body.results)) throw new Error('WP batch: الرد من غير results[]');
   return body;
 }
+
+const wcBatchUpdateStock = (env, items) => wpBatchPost(env, 'variation-stocks', items, 'variation-stocks-snippet.php');
+
+// ── §WOOCOMMERCE::wcSetProductStatus — «مسودة لو كل المقاسات ٠» (v3.7.0) ──
+// POST /wp-json/ecommoda/v1/product-status
+//   body : { items: [{ product_id, variation_ids[], status:'draft', require_zero_stock:true }] }
+//   reply: { success, summary, results[] } بنفس ترتيب المدخلات
+//          status: drafted | unchanged | not_found | variation_mismatch | stock_not_zero | bad_request | save_failed
+// السيرفر بيتحقق إن المقاسات تابعة للمنتج ده فعلًا، وإن **كل** مقاسات المنتج على الموقع كميتها ≤ ٠، وإن المنتج
+// منشور (publish) — غير كده مابيلمسوش. الكود: wordpress/product-status-snippet.php
+const wcSetProductStatus = (env, items) => wpBatchPost(env, WP_PRODUCT_STATUS_ROUTE, items, 'product-status-snippet.php');
 
 // ══════════════════════════════════════════════════════
 // §ORDERING-GUARD
@@ -704,24 +722,29 @@ async function releaseClaim(db, inventoryItemId, triggeredAt, previousTriggeredA
 // الجدول اتعمل يدويًا في D1 من قبل، فالعمود بيتضاف تلقائيًا مرة لكل isolate (PRAGMA ثم ALTER).
 // 🔴 أي فشل هنا = **نسجّل الصف** (fail-open) — الخنق تحسين، مش سبب نفقد معلومة.
 const NOT_LINKED_LOG_INTERVAL_MS = 24 * 60 * 60 * 1000;
-let unlinkedColumnReady = false;
+let stateColumnsReady = false;
 
-async function ensureUnlinkedColumn(db) {
-  if (unlinkedColumnReady) return;
+// أعمدة إضافية على wp_stock_sync_state بتتضاف تلقائيًا مرة لكل isolate (PRAGMA ثم ALTER):
+//   last_unlinked_logged_at (v3.5.0) — خنق not_linked_yet
+//   last_synced_quantity    (v3.7.0) — كاش «آخر كمية زامنّاها» لكل variant (ولكل منتج بمفتاح product:<id>)
+async function ensureStateColumns(db) {
+  if (stateColumnsReady) return;
   const { results } = await db.prepare('PRAGMA table_info(wp_stock_sync_state)').all();
-  if (!(results || []).some((c) => c.name === 'last_unlinked_logged_at')) {
-    await db.prepare('ALTER TABLE wp_stock_sync_state ADD COLUMN last_unlinked_logged_at TEXT').run()
+  const have = new Set((results || []).map((c) => c.name));
+  for (const [col, type] of [['last_unlinked_logged_at', 'TEXT'], ['last_synced_quantity', 'INTEGER']]) {
+    if (have.has(col)) continue;
+    await db.prepare(`ALTER TABLE wp_stock_sync_state ADD COLUMN ${col} ${type}`).run()
       .catch(async (e) => {   // سباق: isolate تاني ضافه في نفس اللحظة
         if (!/duplicate column/i.test(String(e?.message || e))) throw e;
       });
   }
-  unlinkedColumnReady = true;
+  stateColumnsReady = true;
 }
 
 // true = سجّل الصف الدلوقتي (وحجزنا الفترة) · false = اتسجّل خلال آخر ٢٤ ساعة، اتخطّى
 async function shouldLogNotLinked(db, inventoryItemId, now = Date.now()) {
   try {
-    await ensureUnlinkedColumn(db);
+    await ensureStateColumns(db);
     const iso = new Date(now).toISOString();
     const cutoff = new Date(now - NOT_LINKED_LOG_INTERVAL_MS).toISOString();
     const res = await db.prepare(`
@@ -735,6 +758,44 @@ async function shouldLogNotLinked(db, inventoryItemId, now = Date.now()) {
   } catch {
     return true;
   }
+}
+
+// ══════════════════════════════════════════════════════
+// §SYNCED-CACHE (v3.7.0) — «آخر كمية زامنّاها» لكل variant (+ لكل منتج بمفتاح product:<id>)
+// ══════════════════════════════════════════════════════
+// ليه: `products/update` بيضرب مع **أي** تعديل على المنتج (عنوان/صورة/سعر)، فمن غير كاش كل تعديل = نداء ووردبريس
+// (والتعديل الجماعي على مئات المنتجات بيكسر سقف الـ 429 المشترك مع Price-Sync). الكاش بيتخطّى الـ variant اللي
+// كميته ماتغيّرتش من آخر مزامنة ناجحة — من غير نداء ومن غير صف.
+// ⚠️ الكاش = **آخر قيمة زامنّاها** مش القيمة الفعلية على WooCommerce. اللي بيكتبه: نجاح الكتابة (updated/unchanged)
+//    في الويبهوك والشاملة وإعادة الطابور — لو الشاملة كتبت ٦ والكاش لسه ٥ فحدث لاحق بـ ٥ كان هيتخطّى غلط.
+// 🔴 fail-open: أي فشل في القراءة = نعتبر كل حاجة اتغيّرت (نزامن)، وأي فشل في الكتابة = بس الكاش بيفضل قديم.
+async function readSyncedQuantities(db, keys) {
+  const out = new Map();
+  if (!keys.length) return out;
+  await ensureStateColumns(db);
+  for (let i = 0; i < keys.length; i += 90) {   // حد D1: ١٠٠ متغيّر في الاستعلام
+    const chunk = keys.slice(i, i + 90);
+    const { results } = await db.prepare(
+      `SELECT inventory_item_id, last_synced_quantity FROM wp_stock_sync_state WHERE inventory_item_id IN (${chunk.map(() => '?').join(',')})`
+    ).bind(...chunk).all();
+    for (const r of results || []) {
+      if (r.last_synced_quantity !== null && r.last_synced_quantity !== undefined) out.set(String(r.inventory_item_id), Number(r.last_synced_quantity));
+    }
+  }
+  return out;
+}
+
+async function writeSyncedQuantity(db, key, quantity) {
+  try {
+    await ensureStateColumns(db);
+    await db.prepare(`
+      INSERT INTO wp_stock_sync_state (inventory_item_id, last_triggered_at, updated_at, last_synced_quantity)
+      VALUES (?, '', ?, ?)
+      ON CONFLICT(inventory_item_id) DO UPDATE SET
+        last_synced_quantity = excluded.last_synced_quantity,
+        updated_at           = excluded.updated_at
+    `).bind(String(key), new Date().toISOString(), quantity).run();
+  } catch (e) { console.error('[writeSyncedQuantity FAILED]', key, e?.message || e); }
 }
 
 // ══════════════════════════════════════════════════════
@@ -792,7 +853,62 @@ const retryDelete = (db, id, triggeredAt) => db.prepare(
   'DELETE FROM wp_stock_sync_retry WHERE inventory_item_id = ? AND triggered_at = ?'
 ).bind(id, triggeredAt).run();
 
+// ── §DRAFT::interpretDraftResult (v3.7.0) ──
+// نتيجة item واحد من product-status → { entry, cache0, retryable, failed }. مشتركة بين الويبهوك وإعادة الطابور
+// (نفس فكرة applyStockBatchResult). c = { base, total, wpProductId, sku }.
+//   entry     : صف السجل (أو null = مفيش صف — unchanged بيتحسب في الصف المضغوط)
+//   cache0    : نكتب كاش المنتج = ٠ (المنتج بقى مسودة أو كان مش منشور أصلًا) ⇒ مفيش نداءات تانية على نفس الحالة
+//   retryable : في طابور الإعادة بس — stock_not_zero معناها مقاسات لسه ماتزامنتش، فالصف يفضل
+//   failed    : فشل حقيقي (الحجز يتفكّ في الويبهوك)
+function interpretDraftResult(item, c) {
+  const skipped = (reason, notes) => ({
+    entry: {
+      type: 'product_draft_skipped', sku: c.sku ?? null, valueAfter: c.total, notes,
+      extra: { result: 'rejected', stage: 'write', ...c.base, reason, wcResult: item },
+    },
+    cache0: false, retryable: reason === 'stock_not_zero', failed: false,
+  });
+  switch (item?.status) {
+    case 'drafted':
+      return {
+        entry: {
+          type: 'product_drafted', sku: c.sku ?? null, valueAfter: c.total,
+          notes: `كل مقاسات المنتج ٠ على شوبيفاي — اتحوّل لمسودة على WooCommerce (منتج ${c.wpProductId})`,
+          extra: { result: 'success', stage: 'write', ...c.base, wcResult: item },
+        },
+        cache0: true, retryable: false, failed: false,
+      };
+    case 'unchanged':   // مش منشور أصلًا (مسودة/خاص/معلّق) — مابنلمسوش
+      return { entry: null, cache0: true, retryable: false, failed: false };
+    case 'stock_not_zero':
+      return skipped('stock_not_zero', 'المسودة اتأجّلت: فيه مقاس على ووردبريس كميته لسه أكبر من ٠ (مقاس ماتزامنش أو مش مربوط بشوبيفاي) — المنتج فضل منشور');
+    case 'variation_mismatch':
+      return skipped('variation_mismatch', `المقاسات اللي شوبيفاي بعتتها مش تابعة لمنتج ووردبريس ${c.wpProductId} — راجع metafield custom.wordpress_id على المنتج — مفيش حاجة اتغيّرت`);
+    case 'not_found':
+      return skipped('not_found', `منتج ووردبريس ${c.wpProductId} مش موجود أو مش منتج متغيّر (variable) — راجع metafield custom.wordpress_id`);
+    case 'bad_request':
+    case 'save_failed':
+      return {
+        entry: {
+          type: 'wp_update_failed', sku: c.sku ?? null, valueAfter: c.total,
+          notes: `فشل تحويل المنتج لمسودة (${item.status}): ${item.message || ''}`,
+          extra: { result: 'error', stage: 'write', ...c.base, wpStatus: item.status },
+        },
+        cache0: false, retryable: false, failed: true,
+      };
+    default:
+      throw new Error(`status غير معروف من product-status: "${item?.status}"`);
+  }
+}
+
+// صف الطابور لسه فاشل فشل عابر ⇒ attempts+1 من غير صف سجل جديد (ماتغرقش السجل كل ١٥ دقيقة)
+const retryKeepRow = (db, row, lastError) => db.prepare(
+  'UPDATE wp_stock_sync_retry SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE inventory_item_id = ? AND triggered_at = ?'
+).bind(String(lastError || '').slice(0, 300), new Date().toISOString(), row.inventory_item_id, row.triggered_at).run();
+
 // ── §RETRY-QUEUE::drainRetryQueue ── بيشتغل من الـ Cron. الطابور فاضي = SELECT واحد وخروج (صفر نداء لووردبريس).
+// صفوف الطابور نوعين (v3.7.0): مقاس (inventory_item_id عادي) ⇒ نداء variation-stocks · مسودة منتج (مفتاح product:<id>)
+// ⇒ نداء product-status **بعد** المقاسات في نفس الدورة (والسيرفر بيتأكد بنفسه إن كل المقاسات ٠ قبل ما يعمل مسودة).
 async function drainRetryQueue(env, now = Date.now()) {
   await ensureRetryTable(env.DB);
   const { results } = await env.DB.prepare(
@@ -803,15 +919,23 @@ async function drainRetryQueue(env, now = Date.now()) {
   if (!rows.length) return stats;
 
   const pendingList = [];
+  const draftList = [];
   for (const row of rows) {
+    const isDraft = String(row.inventory_item_id).startsWith(PRODUCT_KEY_PREFIX);
     let src = {};
     try { src = JSON.parse(row.source || '{}') || {}; } catch { /* source مجرد تتبّع */ }
-    const base = {
-      origin: 'retry_queue', ...src,
-      inventoryItemId: row.inventory_item_id, variantId: row.variant_id,
-      wordpressVariationId: row.variation_id, locationId: String(env.LOCATION_ID || ''),
-      attempt: row.attempts + 1, queuedAt: row.first_queued_at, triggeredAt: row.triggered_at,
-    };
+    const base = isDraft
+      ? {
+          origin: 'retry_queue', ...src, kind: 'draft', productId: src.productId ?? row.variant_id,
+          wordpressProductId: Number(row.variation_id), productTotal: src.total ?? null,
+          attempt: row.attempts + 1, queuedAt: row.first_queued_at, triggeredAt: row.triggered_at,
+        }
+      : {
+          origin: 'retry_queue', ...src,
+          inventoryItemId: row.inventory_item_id, variantId: row.variant_id,
+          wordpressVariationId: row.variation_id, locationId: String(env.LOCATION_ID || ''),
+          attempt: row.attempts + 1, queuedAt: row.first_queued_at, triggeredAt: row.triggered_at,
+        };
     const rlog = (entry) => safeWriteLog(env.DB, { tool: TOOL_NAME, sku: row.sku, ...entry });
 
     // ① انتهت المحاولات أو عدّى عليه ٢٤ ساعة ⇒ فشل نهائي واضح (مش صمت)
@@ -820,7 +944,9 @@ async function drainRetryQueue(env, now = Date.now()) {
       await rlog({
         type: 'wp_update_failed',
         valueAfter: row.quantity,
-        notes: `خلّصت محاولات الإعادة (${row.attempts}) أو عدّى ٢٤ ساعة في الطابور — الاستوك على الموقع ممكن يكون قديم (آخر خطأ: ${row.last_error || '—'}). المزامنة الشاملة بتصلّحه.`,
+        notes: isDraft
+          ? `خلّصت محاولات الإعادة (${row.attempts}) أو عدّى ٢٤ ساعة في الطابور — المنتج ممكن يفضل منشور على الموقع رغم إن كل مقاساته ٠ (آخر خطأ: ${row.last_error || '—'}).`
+          : `خلّصت محاولات الإعادة (${row.attempts}) أو عدّى ٢٤ ساعة في الطابور — الاستوك على الموقع ممكن يكون قديم (آخر خطأ: ${row.last_error || '—'}). المزامنة الشاملة بتصلّحه.`,
         extra: { result: 'error', stage: 'write', ...base },
       });
       await retryDelete(env.DB, row.inventory_item_id, row.triggered_at);
@@ -836,7 +962,9 @@ async function drainRetryQueue(env, now = Date.now()) {
       if (st && st.last_triggered_at > row.triggered_at) {
         await rlog({
           type: 'stale_event_skipped',
-          notes: 'الحدث كان في طابور الإعادة وبعدين اتعالج حدث أحدث لنفس الـ variant — اتشال من الطابور من غير كتابة قيمة قديمة',
+          notes: isDraft
+            ? 'مسودة المنتج كانت في طابور الإعادة وبعدين اتعالج حدث أحدث لنفس المنتج — اتشالت من الطابور من غير ما نغيّر حالة المنتج'
+            : 'الحدث كان في طابور الإعادة وبعدين اتعالج حدث أحدث لنفس الـ variant — اتشال من الطابور من غير كتابة قيمة قديمة',
           extra: { result: 'rejected', stage: 'lookup', ...base },
         });
         await retryDelete(env.DB, row.inventory_item_id, row.triggered_at);
@@ -845,12 +973,15 @@ async function drainRetryQueue(env, now = Date.now()) {
       }
     }
 
+    if (isDraft) { draftList.push({ row, src, base, rlog }); continue; }
+
     // ③ جاهز للإرسال — نفس flushStockBatch بتاع الشاملة (نفس triple-check ونفس تحويل النتيجة لصف)
     const p = {
       variantId: row.variant_id, inventoryItemId: row.inventory_item_id, sku: row.sku,
       wordpressVariationId: row.variation_id, quantity: row.quantity, base,
       syncNote: `تمّت مزامنة المخزون بنجاح (إعادة من الطابور — المحاولة ${row.attempts + 1})`,
       retryLater: false, lastError: null,
+      cacheDb: env.DB,   // نجاح الإعادة بيحدّث كاش «آخر كمية زامنّاها»
       // 429 أو أي خطأ عابر في النداء ⇒ الصف يفضل في الطابور (من غير صف سجل جديد كل دورة)
       log: async (entry) => {
         if (entry.type === 'rate_limited' || entry.type === 'wp_unavailable_queued' || entry.type === 'unexpected_error') {
@@ -865,17 +996,55 @@ async function drainRetryQueue(env, now = Date.now()) {
     pendingList.push(p);
   }
 
+  let flushed = { rateLimited: false };
   if (pendingList.length) {
-    await flushStockBatch(env, pendingList);
+    flushed = await flushStockBatch(env, pendingList);
     for (const p of pendingList) {
       if (p.retryLater) {
-        await env.DB.prepare(
-          'UPDATE wp_stock_sync_retry SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE inventory_item_id = ? AND triggered_at = ?'
-        ).bind(String(p.lastError || '').slice(0, 300), new Date().toISOString(), p.row.inventory_item_id, p.row.triggered_at).run();
+        await retryKeepRow(env.DB, p.row, p.lastError);
         stats.kept++;
       } else {
         await retryDelete(env.DB, p.row.inventory_item_id, p.row.triggered_at);
         stats.sent++;
+      }
+    }
+  }
+
+  if (draftList.length) {
+    if (flushed.rateLimited) {
+      // الموقع لسه رافض/واقع — مفيش نداء تاني عليه في نفس الدورة
+      for (const d of draftList) { await retryKeepRow(env.DB, d.row, 'الموقع لسه رافض/واقع — المسودة اتأجّلت للدورة الجاية'); stats.kept++; }
+    } else {
+      if (pendingList.length) await sleep(WP_BATCH_GAP_MS);   // نداءين متتاليين مش متوازيين
+      const valid = [], items = [];
+      for (const d of draftList) {
+        const vids = Array.isArray(d.src.variationIds) ? d.src.variationIds.map(toPositiveInt).filter(Boolean) : [];
+        if (!vids.length || !toPositiveInt(d.row.variation_id)) {   // صف فاسد (مش المفروض يحصل) — نشيله بصف واضح
+          await d.rlog({ type: 'wp_update_failed', notes: 'صف مسودة في الطابور من غير product_id أو variation_ids صالحة — اتشال', extra: { result: 'error', stage: 'write', ...d.base } });
+          await retryDelete(env.DB, d.row.inventory_item_id, d.row.triggered_at);
+          stats.expired++;
+          continue;
+        }
+        valid.push(d);
+        items.push({ product_id: Number(d.row.variation_id), variation_ids: vids, status: 'draft', require_zero_stock: true });
+      }
+      if (items.length) {
+        let body = null, err = null;
+        try { body = await wcSetProductStatus(env, items); } catch (e) { err = e; }
+        for (let i = 0; i < valid.length; i++) {
+          const d = valid[i];
+          if (err || !body.results[i] || Number(body.results[i].product_id) !== Number(d.row.variation_id)) {
+            await retryKeepRow(env.DB, d.row, err ? (err.message || String(err)) : 'رد product-status مش مطابق للمدخلات');
+            stats.kept++;
+            continue;
+          }
+          const r = interpretDraftResult(body.results[i], { base: d.base, total: d.src.total ?? null, wpProductId: Number(d.row.variation_id), sku: null });
+          if (r.retryable) { await retryKeepRow(env.DB, d.row, 'stock_not_zero — لسه فيه مقاس كميته > ٠ على الموقع'); stats.kept++; continue; }
+          if (r.entry) await d.rlog(r.entry);
+          if (r.cache0) await writeSyncedQuantity(env.DB, d.row.inventory_item_id, 0);
+          await retryDelete(env.DB, d.row.inventory_item_id, d.row.triggered_at);
+          stats.sent++;
+        }
       }
     }
   }
@@ -897,7 +1066,11 @@ async function getRetryQueueStatus(db, limit = 20) {
     cron: '15min',
     maxAttempts: RETRY_MAX_ATTEMPTS,
     maxAgeHours: RETRY_MAX_AGE_MS / 3600000,
-    rows: results || [],
+    rows: (results || []).map((r) => ({
+      ...r,
+      // v3.7.0: صف المسودة مفتاحه product:<id> (variation_id = رقم منتج ووردبريس)
+      kind: String(r.inventory_item_id).startsWith(PRODUCT_KEY_PREFIX) ? 'draft' : 'stock',
+    })),
   };
 }
 
@@ -1052,6 +1225,35 @@ export default {
           else add(false, 'WooCommerce batch endpoint', `HTTP ${res.status} (المتوقع 400 على items فاضية)`);
         } catch (e) { add(false, 'WooCommerce batch endpoint', `تعذّر الوصول: ${e.message}`); }
 
+        // endpoint المسودة (v3.7.0) — نفس الفكرة: items:[] بدون أي كتابة. 404 = السنيپت لسه ما اتلصقش (المخزون بيشتغل عادي
+        // بس مفيش مسودة: المحاولة بتتسجّل unexpected_error/الطابور). الفحص مش بيتعمل لو الميزة مقفولة (DRAFT_ON_ZERO_STOCK=off).
+        const draftOn = String(env.DRAFT_ON_ZERO_STOCK ?? 'on').toLowerCase() !== 'off';
+        if (!draftOn) {
+          add(true, 'WooCommerce product-status endpoint', 'الميزة مقفولة (DRAFT_ON_ZERO_STOCK=off) — مفيش مسودات');
+        } else {
+          try {
+            const res = await fetch(`${String(env.WP_BASE_URL || '').replace(/\/$/, '')}/wp-json/ecommoda/v1/${WP_PRODUCT_STATUS_ROUTE}`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-EcomModa-Secret': env.WP_SYNC_SECRET || '' },
+              body: JSON.stringify({ items: [] }),
+            });
+            if (res.status === 400) add(true, 'WooCommerce product-status endpoint', '400 على items فاضية = route المسودة شغّال والسر مقبول');
+            else if (res.status === 404) add(false, 'WooCommerce product-status endpoint', '404 — سنيپت المسودة (product-status) لسه ما اتلصقش على WordPress — المخزون شغّال بس مفيش تحويل لمسودة');
+            else if (res.status === 401 || res.status === 403) add(false, 'WooCommerce product-status endpoint', `${res.status} — WP_SYNC_SECRET مرفوض من WordPress`);
+            else if (res.status === 429) add(false, 'WooCommerce product-status endpoint', '429 — سقف الاستضافة (استنى ~دقيقتين وأعد الفحص)');
+            else add(false, 'WooCommerce product-status endpoint', `HTTP ${res.status} (المتوقع 400 على items فاضية)`);
+          } catch (e) { add(false, 'WooCommerce product-status endpoint', `تعذّر الوصول: ${e.message}`); }
+        }
+
+        // 🔴 products/update بيبعت inventory_quantity = إجمالي كل المواقع (مفيش location_id). المتجر عنده موقع واحد (قرار 07-12-2026)
+        // — لو اتفتح موقع تاني الإجمالي هيتبعت لووردبريس مجموع المواقع كلها، فلازم نعرف.
+        try {
+          const data = await shopifyGQL(env, '{ locations(first: 20, includeInactive: false) { nodes { id name isActive fulfillsOnlineOrders } } }');
+          const locs = (data?.locations?.nodes || []).filter((l) => l.isActive);
+          if (locs.length <= 1) add(true, 'Shopify Locations', `موقع واحد نشط (${locs[0]?.name || '—'}) — inventory_quantity = مخزون الموقع الوحيد`);
+          else add(false, 'Shopify Locations', `${locs.length} مواقع نشطة (${locs.map((l) => l.name).join(' · ')}) — webhook products/update بيبعت إجمالي كل المواقع، مش الموقع ${env.LOCATION_ID} بس ⇒ الاستوك على ووردبريس هيبقى مجموعهم`);
+        } catch (e) { add(true, 'Shopify Locations', `ماتفحصتش (${String(e.message).slice(0, 120)}) — تأكد يدويًا إن المتجر لسه عنده موقع واحد`); }
+
         return json({ ok: checks.every(c => c.ok), checks }, 200, request);
       }
 
@@ -1077,6 +1279,8 @@ export default {
           bulk: { pageSize: BULK_SYNC_PAGE_SIZE, wpBatchSize: WP_BATCH_SIZE },
           retryQueue: { cron: '15min', batch: RETRY_QUEUE_BATCH, maxAttempts: RETRY_MAX_ATTEMPTS, maxAgeHours: RETRY_MAX_AGE_MS / 3600000 },
           webhookPath: '/webhook',
+          webhookTopic: 'products/update',
+          draftOnZeroStock: String(env.DRAFT_ON_ZERO_STOCK ?? 'on').toLowerCase() !== 'off',
           env: {
             LOCATION_ID: env.LOCATION_ID || null,
             SHOP_DOMAIN: env.SHOP_DOMAIN || null,
@@ -1237,7 +1441,7 @@ export default {
 
 // ══════════════════════════════════════════════════════
 // §WEBHOOK — handleShopifyWebhook فقط بيتحقق من التوقيع ويرد فوراً.
-// كل الشغل الفعلي (lookup + WooCommerce calls) بيحصل في processInventoryWebhook
+// كل الشغل الفعلي (WooCommerce calls) بيحصل في processProductWebhook
 // جوه ctx.waitUntil — عشان منتخطاش الـ 5 ثواني اللي Shopify بتدّيها.
 // تجاوزها = retry = تشغيل نفس الحدث مرتين (راجع webhook-receivers.md §6).
 // ══════════════════════════════════════════════════════
@@ -1293,7 +1497,7 @@ async function handleShopifyWebhook(request, env, ctx) {
   // الرد بيتبعت فوراً بعد التحقق — الشغل الحقيقي في الخلفية، عشان
   // منتخطاش الـ 5 ثواني اللي Shopify بتدّيها.
   ctx.waitUntil(
-    processInventoryWebhook(env, payload, { webhookId, eventId, topic, triggeredAt, signedWith }).catch((e) =>
+    processProductWebhook(env, payload, { webhookId, eventId, topic, triggeredAt, signedWith }).catch((e) =>
       writeLog(env.DB, {
         tool: TOOL_NAME,
         type: 'unexpected_error',
@@ -1306,221 +1510,294 @@ async function handleShopifyWebhook(request, env, ctx) {
   return new Response('OK (accepted)', { status: 200 });
 }
 
-// ── §WEBHOOK::processInventoryWebhook ──
-// كل المنطق الفعلي بعد التحقق من الـ HMAC — بيشتغل في الخلفية
-// (ctx.waitUntil) ومبيرجعش Response؛ كل نتيجة (نجاح أو تخطي) بتتسجل
-// في D1 لأن ده الطريقة الوحيدة لمراقبة Worker بلا واجهة.
-async function processInventoryWebhook(env, payload, meta) {
+// ── §WEBHOOK::processProductWebhook (v3.7.0 — `products/update`) ──
+// كل المنطق الفعلي بعد التحقق من الـ HMAC — بيشتغل في الخلفية (ctx.waitUntil) ومبيرجعش Response.
+// الـ payload فيه المنتج كله: مقاساته (sku · inventory_item_id · inventory_quantity · metafield الربط) و
+// metafield `custom.wordpress_id` على مستوى المنتج — فمفيش نداء شوبيفاي خالص.
+//
+// ⚠️ `inventory_quantity` = available **مجموعة على كل المواقع** (مفيش location_id) — المتجر عنده موقع واحد
+//    (قرار أحمد 07-12-2026: مش هيفتح موقع تاني) والـ 🩺 diag بيحذّر لو الـ Locations > ١.
+// ⚠️ `products/update` بيضرب مع أي تعديل (عنوان/صورة/سعر) — الكاش (§SYNCED-CACHE) بيتخطّى المقاس اللي كميته ماتغيّرتش.
+// 🔴 أي فشل في الكاش = fail-open (نزامن). حارس الترتيب (claimIfNewer) بيتحجز **حتى لو الكاش قال «ماتغيّرش»**،
+//    وإلا حدث أقدم وصل متأخر ممكن يكتب قيمة قديمة.
+async function processProductWebhook(env, payload, meta) {
   const { webhookId, eventId, topic, triggeredAt, signedWith } = meta;
   const startedAt = Date.now();
-  // بيتحطّ في extra بتاع كل صف — عشان نعرف من السجل نفسه أي تسليمة جت من
-  // الاشتراك الجديد وأي واحدة لسه من القديم، من غير ما نفتح شوبيفاي.
   const source = { webhookId, eventId, topic, signedWith };
+  const productId = payloadId(payload);
 
   // ── §WEBHOOK::payloadGuard ──
-  // البج المعروف في API 2026-01: أحياناً الـ payload بيوصل فاضي.
-  // مفيش أي fallback ممكن — مفيش inventory_item_id نتعرف بيه على حاجة.
-  if (!payload.inventory_item_id) {
+  if (!productId || !Array.isArray(payload.variants)) {
     await writeLog(env.DB, {
-      tool: TOOL_NAME,
-      type: 'empty_payload_bug',
-      notes: 'Payload وصل فاضي من Shopify (بج معروف API 2026-01) — تعذّر معرفة أي variant اتغير',
+      tool: TOOL_NAME, type: 'empty_payload_bug',
+      notes: 'Payload وصل فاضي أو من غير variants[] — تعذّر معرفة أي مقاس اتغيّر',
       extra: { result: 'rejected', stage: 'lookup', ...source, triggeredAt },
     });
     return;
   }
 
-  const inventoryItemId = String(payload.inventory_item_id);
-  const locationId = String(payload.location_id || '');
-  const available = toQuantity(payload.available);
+  const wpProductId = toPositiveInt(payloadMetafield(payload.metafields, 'custom', 'wordpress_id'));
 
-  // ── §WEBHOOK::quantityGuard ──
-  // 🔴 من غير الحارس ده الكمية بتتمرّر لـ WooCommerce زي ما هي. لو
-  // `available` وصلت null أو غايبة (بيحصل لو التتبّع اتقفل على الـ variant،
-  // أو مع الـ payload الناقص فوق)، كنا بنبعت `{"quantity": null}` —
-  // ووردبريس بيفسّرها صفر، يعني **بنصفّر استوك منتج شغّال** ونسجّلها
-  // `synced` بنجاح. أخطر حالة صامتة في المسار ده.
-  if (available === null) {
-    await writeLog(env.DB, {
-      tool: TOOL_NAME,
-      type: 'empty_payload_bug',
-      notes: `الكمية (available) وصلت غير صالحة من Shopify: ${JSON.stringify(payload.available)} — اتوقف قبل الكتابة على WooCommerce`,
-      extra: { result: 'rejected', stage: 'lookup', ...source, inventoryItemId, locationId, available, triggeredAt },
+  // ── المقاسات: اللي مربوط ومش مربوط + إجمالي الكمية ──
+  // الإجمالي = مجموع max(0, الكمية) لكل المقاسات (مربوطة أو لأ). أي كمية مش رقم ⇒ الإجمالي «غير معروف»
+  // (null) ⇒ مفيش مسودة أبدًا (نفس مبدأ quantityGuard: غير معروف ≠ صفر).
+  const variants = [];
+  let total = 0, totalKnown = true;
+  for (const v of payload.variants) {
+    const qty = toQuantity(v?.inventory_quantity);
+    if (qty === null) totalKnown = false; else total += Math.max(0, qty);
+    variants.push({
+      variantId: payloadId(v), inventoryItemId: v?.inventory_item_id != null ? String(v.inventory_item_id) : null,
+      sku: v?.sku || null, qty,
+      wpVarId: toPositiveInt(payloadMetafield(v?.metafields, 'custom', 'wordpress_variation_id')),
     });
-    return;
+  }
+  const productTotal = totalKnown ? total : null;
+  const productBase = { ...source, productId, wordpressProductId: wpProductId, productTotal, variantsInPayload: variants.length };
+  const wlog = (entry) => safeWriteLog(env.DB, { tool: TOOL_NAME, ...entry });
+  let rows = 0;   // عدد صفوف السجل اللي اتكتبت (لو صفر ⇒ صف نبض واحد مضغوط تحت)
+  const row = async (entry) => { rows++; return wlog(entry); };
+
+  const linked = variants.filter((v) => v.wpVarId && v.variantId && v.inventoryItemId);
+  const unlinked = variants.filter((v) => !v.wpVarId);
+
+  // ── غير المربوط: صف not_linked_yet بخنق ٢٤ س (نفس سلوك v3.5.0) ──
+  for (const v of unlinked) {
+    if (!v.inventoryItemId) continue;
+    if (!(await shouldLogNotLinked(env.DB, v.inventoryItemId))) continue;
+    await row({
+      type: 'not_linked_yet', sku: v.sku,
+      notes: 'الـ variant ده لسه من غير WordPress Variation Id metafield',
+      extra: { result: 'rejected', stage: 'lookup', origin: 'webhook', ...productBase, inventoryItemId: v.inventoryItemId, variantId: v.variantId },
+    });
   }
 
-  // ── §WEBHOOK::locationGuard ──
-  // 🔴 الشرط `env.LOCATION_ID &&` معناه إن غياب المتغيّر **مابيرميش** —
-  // بيلغي الحارس بالكامل بصمت. مفيش صف location_skipped في التاريخ كله
-  // (المتجر عنده موقع واحد)، فالسجل مش هيكشف الغياب ده أبدًا — التأكيد
-  // الوحيد: Worker → Settings → Variables بالعين.
-  if (env.LOCATION_ID && locationId !== env.LOCATION_ID) {
-    await writeLog(env.DB, {
-      tool: TOOL_NAME,
-      type: 'location_skipped',
-      notes: `location_id (${locationId}) مختلف عن LOCATION_ID المتوقع`,
-      extra: { result: 'rejected', stage: 'lookup', ...source, inventoryItemId, locationId, available },
-    });
-    return;
-  }
+  // ── الكاش: آخر كمية زامنّاها لكل مقاس + للمنتج (product:<id>) ──
+  let cache = new Map();
+  try { cache = await readSyncedQuantities(env.DB, [...linked.map((v) => v.inventoryItemId), PRODUCT_KEY_PREFIX + productId]); }
+  catch (e) { console.error('[cache read failed — fail-open]', e?.message || e); }
+  const productCache = cache.get(PRODUCT_KEY_PREFIX + productId);
 
-  // ── §WEBHOOK::orderingGuard ──
-  // Shopify مش بتضمن ترتيب تسليم الويبهوكات — حدث متأخر (retry أو
-  // تسليم out-of-order) ممكن يكتب رقم قديم فوق رقم أحدث. claimIfNewer
-  // بتقارن X-Shopify-Triggered-At بآخر حدث اتعالج لنفس الـ variant
-  // بعملية atomic واحدة (راجع §ORDERING-GUARD).
-  let claimedTriggeredAt = null;
-  let previousTriggeredAt = null;
-  if (triggeredAt) {
-    const { claimed, previousTriggeredAt: prev } = await claimIfNewer(env.DB, inventoryItemId, triggeredAt);
-    if (!claimed) {
-      await writeLog(env.DB, {
-        tool: TOOL_NAME,
-        type: 'stale_event_skipped',
-        notes: 'الحدث ده أقدم من (أو مساوي لـ) آخر حدث اتعالج لنفس الـ variant — تم التجاهل لمنع الكتابة فوق قيمة أحدث',
-        extra: { result: 'rejected', stage: 'lookup', ...source, inventoryItemId, locationId, available, triggeredAt },
-      });
-      return;
-    }
-    claimedTriggeredAt = triggeredAt;
-    previousTriggeredAt = prev;
-  } else {
-    // مفيش X-Shopify-Triggered-At في الـ headers — نكمل عادي بس نسجل
-    // إننا مش قادرين نتحقق من الترتيب في الحالة دي. مش خطأ.
-    await writeLog(env.DB, {
-      tool: TOOL_NAME,
+  if (!triggeredAt && linked.length) {
+    await row({
       type: 'no_triggered_at_header',
       notes: 'X-Shopify-Triggered-At مش موجود — تم التنفيذ من غير ordering guard',
-      extra: { stage: 'lookup', ...source, inventoryItemId, locationId, available },
+      extra: { stage: 'lookup', origin: 'webhook', ...productBase },
     });
   }
 
-  // ── §WEBHOOK::releaseOnTransientFailure ──
-  // بترجّع الحجز بس في الفشل المؤقّت (WooCommerce واقع، Shopify رجّع خطأ)
-  // — مش في نتيجة بيانات نهائية زي sku_mismatch. من غيرها، أي إعادة
-  // مزامنة لاحقة لنفس الحدث بترجع stale_event_skipped وتضيع.
-  const release = async () => {
-    if (!claimedTriggeredAt) return;
-    await releaseClaim(env.DB, inventoryItemId, claimedTriggeredAt, previousTriggeredAt).catch(() => {});
+  // ── §WEBHOOK::orderingGuard + الكاش — لكل مقاس مربوط ──
+  const pending = [];
+  const claims = [];            // للتحرير لو حصل خطأ غير متوقع
+  let staleCount = 0, cacheHits = 0;
+  const releaseAll = async () => {
+    for (const c of claims) await releaseClaim(env.DB, c.id, c.at, c.prev).catch(() => {});
   };
 
   try {
-    // ── §WEBHOOK::liveLookup ──
-    // استعلام لحظي في كل مرة — مقصود: الـ metafield ممكن تتضاف بعد
-    // كده، وأي cache دائم هيخلي variant اتربط لسه يفضل not_linked_yet.
-    const variant = await lookupVariantByInventoryItem(env, inventoryItemId);
-
-    if (!variant) {
-      await writeLog(env.DB, {
-        tool: TOOL_NAME,
-        type: 'variant_not_found',
-        notes: 'مفيش variant مرتبط بالـ inventory_item_id ده على Shopify',
-        extra: { result: 'rejected', stage: 'lookup', ...source, inventoryItemId, locationId, available },
-      });
-      return;
-    }
-
-    if (!variant.wordpressVariationId) {
-      // §NOT-LINKED-THROTTLE — صف واحد لكل variant كل ٢٤ ساعة (الباقي اتخطّى بلا صف)
-      if (!(await shouldLogNotLinked(env.DB, inventoryItemId))) return;
-      await writeLog(env.DB, {
-        tool: TOOL_NAME,
-        type: 'not_linked_yet',
-        sku: variant.sku,
-        notes: 'الـ variant ده لسه من غير WordPress Variation Id metafield',
-        extra: { result: 'rejected', stage: 'lookup', ...source, inventoryItemId, variantId: variant.variantId, locationId, available },
-      });
-      return;
-    }
-
-    // ── §WEBHOOK::syncStock ── (v3.3.0) نداء واحد لـ endpoint الدفعات بدل GET + POST ──
-    // السيرفر بيعمل triple-check (SKU + GTIN) ويكتب (أو يرجّع unchanged من غير كتابة). نفس
-    // flushStockBatch وapplyStockBatchResult بتوع الشاملة — يعني تحويل النتيجة لصف D1 واحد في الاتنين.
-    // 🔴 429 بجسم فاضي (سقف الاستضافة) = الحدث مايتفقدش: بيتحفظ في طابور الإعادة والحجز بيفضل،
-    //    والـ Cron بيعيده. ممنوع إعادة محاولة هنا (كل نداء زيادة وقت الضغط بيزوّد الـ 429).
-    let logged = true;
-    const p = {
-      variantId: variant.variantId, inventoryItemId, sku: variant.sku,
-      wordpressVariationId: variant.wordpressVariationId, quantity: available,
-      base: {
-        origin: 'webhook', ...source, inventoryItemId, variantId: variant.variantId,
-        wordpressVariationId: variant.wordpressVariationId, locationId,
-      },
-      syncNote: () => `تمّت مزامنة المخزون بنجاح (${Date.now() - startedAt}ms)`,
-      deferred: false, deferNote: null, retryAfterSec: null, deferType: null, httpStatus: null,
-      log: async (entry) => {
-        if (entry.type === 'rate_limited' || entry.type === 'wp_unavailable_queued') {   // flushStockBatch بلّغ بـ 429 أو 52x — القرار (طابور/فشل) هنا تحت
-          p.deferred = true; p.deferNote = entry.notes; p.retryAfterSec = entry.extra?.retryAfterSec ?? null;
-          p.deferType = entry.type; p.httpStatus = entry.extra?.httpStatus ?? null;
-          return true;
-        }
-        const ok = await safeWriteLog(env.DB, { tool: TOOL_NAME, sku: variant.sku, ...entry });
-        if (!ok) logged = false;
-        return ok;
-      },
-      release: async () => { if (!p.deferred) await release(); },   // مأجَّل = الحجز يفضل (الطابور ماسكه)
-      wasLogged: () => logged,
-    };
-    await flushStockBatch(env, [p]);
-
-    if (p.deferred) {
-      const wpId = variant.wordpressVariationId;
-      let q = null, qErr = null;
-      try {
-        q = await enqueueRetry(env.DB, {
-          inventoryItemId, variationId: wpId, variantId: variant.variantId, sku: variant.sku,
-          quantity: available, triggeredAt: triggeredAt || new Date().toISOString(),
-          claimed: !!claimedTriggeredAt, lastError: p.deferNote,
-          source: { webhookId, eventId, topic, signedWith },
+    for (const v of linked) {
+      const base = {
+        origin: 'webhook', ...productBase, inventoryItemId: v.inventoryItemId, variantId: v.variantId,
+        wordpressVariationId: v.wpVarId, locationId: String(env.LOCATION_ID || ''),
+      };
+      // 🔴 quantityGuard: كمية مش رقم ⇒ مفيش كتابة (من غيرها {quantity:null} بيتفسّر صفر على ووردبريس)
+      if (v.qty === null) {
+        await row({
+          type: 'empty_payload_bug', sku: v.sku,
+          notes: `الكمية (inventory_quantity) وصلت غير صالحة من Shopify — اتوقف قبل الكتابة على WooCommerce`,
+          extra: { result: 'rejected', stage: 'lookup', ...base },
         });
-      } catch (e) { qErr = e; }
-
-      if (q?.queued) {
-        const unavail = p.deferType === 'wp_unavailable_queued';
-        await safeWriteLog(env.DB, {
-          tool: TOOL_NAME, type: unavail ? 'wp_unavailable_queued' : 'rate_limited', sku: variant.sku, valueAfter: available,
-          notes: unavail
-            ? `الموقع مش متاح لحظيًا (${p.httpStatus ? 'HTTP ' + p.httpStatus : 'شبكة/timeout'}) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ١٥ دقيقة)`
-            : 'WordPress رفض بسبب سقف الاستضافة (429) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ١٥ دقيقة)',
-          extra: { result: 'warning', stage: 'write', ...p.base, retryAfterSec: p.retryAfterSec, httpStatus: p.httpStatus, queued: true, claimKept: !!claimedTriggeredAt },
-        });
-        if (q.replaced) {
-          await safeWriteLog(env.DB, {
-            tool: TOOL_NAME, type: 'stale_event_skipped', sku: q.replaced.sku ?? variant.sku,
-            notes: 'حدث أقدم كان في طابور الإعادة لنفس الـ variant وجه حدث أحدث — اتبدّل بالأحدث',
-            extra: { result: 'rejected', stage: 'lookup', ...p.base, replacedTriggeredAt: q.replaced.triggered_at },
-          });
-        }
-      } else if (qErr) {
-        // الطابور نفسه فشل — رجوع للسلوك القديم: فشل واضح + إرجاع الحجز
-        await release();
-        await safeWriteLog(env.DB, {
-          tool: TOOL_NAME, type: 'wp_update_failed', sku: variant.sku, valueAfter: available,
-          notes: `${p.deferNote} — وفشل حفظ الحدث في طابور الإعادة: ${qErr.message || qErr}`,
-          extra: { result: 'error', stage: 'write', ...p.base, claimReleased: !!claimedTriggeredAt },
-        });
-      } else {
-        await safeWriteLog(env.DB, {
-          tool: TOOL_NAME, type: 'stale_event_skipped', sku: variant.sku,
-          notes: 'فيه حدث أحدث لنفس الـ variant متخزّن في طابور الإعادة — الحدث ده أقدم، تم التجاهل',
-          extra: { result: 'rejected', stage: 'lookup', ...p.base },
-        });
+        continue;
       }
+      let claimedAt = null, prevAt = null;
+      if (triggeredAt) {
+        const c = await claimIfNewer(env.DB, v.inventoryItemId, triggeredAt);
+        if (!c.claimed) { staleCount++; continue; }
+        claimedAt = triggeredAt; prevAt = c.previousTriggeredAt;
+        claims.push({ id: v.inventoryItemId, at: claimedAt, prev: prevAt });
+      }
+      if (cache.get(v.inventoryItemId) === v.qty) { cacheHits++; continue; }   // ماتغيّرتش من آخر مزامنة
+
+      const p = {
+        variantId: v.variantId, inventoryItemId: v.inventoryItemId, sku: v.sku,
+        wordpressVariationId: v.wpVarId, quantity: v.qty, base,
+        syncNote: () => `تمّت مزامنة المخزون بنجاح (${Date.now() - startedAt}ms)`,
+        quietUnchanged: true,          // unchanged ⇒ مفيش صف لكل مقاس (الصف المضغوط تحت)
+        cacheDb: env.DB,               // نجاح الكتابة بيحدّث الكاش
+        deferred: false, deferNote: null, retryAfterSec: null, deferType: null, httpStatus: null,
+        claimedAt, prevAt, logged: true,
+        log: async (entry) => {
+          if (entry.type === 'rate_limited' || entry.type === 'wp_unavailable_queued') {
+            p.deferred = true; p.deferNote = entry.notes; p.retryAfterSec = entry.extra?.retryAfterSec ?? null;
+            p.deferType = entry.type; p.httpStatus = entry.extra?.httpStatus ?? null;
+            return true;
+          }
+          rows++;
+          const ok = await safeWriteLog(env.DB, { tool: TOOL_NAME, sku: v.sku, ...entry });
+          if (!ok) p.logged = false;
+          return ok;
+        },
+        release: async () => {
+          if (p.deferred || !p.claimedAt) return;   // مأجَّل = الحجز يفضل (الطابور ماسكه)
+          await releaseClaim(env.DB, v.inventoryItemId, p.claimedAt, p.prevAt).catch(() => {});
+        },
+        wasLogged: () => p.logged,
+      };
+      pending.push(p);
     }
 
+    // ── §WEBHOOK::syncStock — نداء دفعات واحد لكل المقاسات اللي اتغيّرت ──
+    // 🔴 429 فاضي / الموقع واقع ⇒ المقاس بيتحفظ في الطابور والحجز بيفضل. ممنوع إعادة محاولة هنا.
+    let flushed = { outcomes: [], rateLimited: false };
+    if (pending.length) flushed = await flushStockBatch(env, pending);
+    for (const p of pending) if (p.deferred) { await queueDeferredVariant(env, p, { triggeredAt, source }); rows++; }
+
+    // ── §DRAFT — «كل المقاسات ٠ ⇒ مسودة على ووردبريس» (v3.7.0) ──
+    let draftOutcome = null;
+    const draftOn = String(env.DRAFT_ON_ZERO_STOCK ?? 'on').toLowerCase() !== 'off';
+    const wantsDraft = draftOn && wpProductId && productTotal === 0 && linked.length > 0 && staleCount === 0;
+    if (productTotal !== null && productTotal > 0 && productCache === 0) {
+      await writeSyncedQuantity(env.DB, PRODUCT_KEY_PREFIX + productId, productTotal);   // رجع فيه مخزون ⇒ نسمح بمسودة جديدة بعدين
+    }
+    if (wantsDraft && productCache !== 0) {
+      draftOutcome = await processProductDraft(env, {
+        productId, wpProductId, productBase, linked, triggeredAt, source, flushed,
+        pendingCount: pending.length, wlog: row,
+      });
+    }
+
+    // ── الصف المضغوط: لو الحدث ماكتبش أي صف (كل المقاسات ماتغيّرتش/مضغوطة) ⇒ صف نبض واحد ──
+    // مهم لشريط الحالة («آخر تسليمة ويبهوك»): من غيره حدث تعديل عنوان ماله أثر في السجل.
+    if (rows === 0) {
+      const changed = pending.length;
+      await wlog({
+        type: staleCount && !cacheHits && !changed ? 'stale_event_skipped' : 'no_stock_change_skipped',
+        sku: linked[0]?.sku ?? null, valueAfter: productTotal,
+        notes: staleCount && !cacheHits && !changed
+          ? 'الحدث أقدم من آخر حدث اتعالج لمقاسات المنتج ده — تم التجاهل لمنع الكتابة فوق قيمة أحدث'
+          : `تحديث منتج من غير تغيير مخزون يستدعي كتابة — ${cacheHits} مقاس بنفس الكمية${changed ? ` و${changed} مقاس بنفس القيمة على الموقع` : ''}${staleCount ? ` · ${staleCount} مقاس أقدم من آخر حدث` : ''}${unlinked.length ? ` · ${unlinked.length} مقاس غير مربوط` : ''}`,
+        extra: {
+          result: staleCount && !cacheHits && !changed ? 'rejected' : 'already', stage: staleCount && !cacheHits && !changed ? 'lookup' : 'write',
+          origin: 'webhook', ...productBase, linkedVariants: linked.length, cacheHits, staleVariants: staleCount, unlinkedVariants: unlinked.length,
+          draft: draftOutcome,
+        },
+      });
+    }
   } catch (e) {
-    // أي خطأ غير متوقع (Shopify API فشل، WooCommerce ما ردّش، إلخ) — نسجله.
-    // الرد لـ Shopify اتبعت خلاص (200) قبل ما الكود ده حتى يشتغل، فمفيش
-    // خطر إلغاء الاشتراك.
-    await release();
+    // أي خطأ غير متوقع — الرد لشوبيفاي اتبعت خلاص (200) قبل ما الكود ده يشتغل، فمفيش خطر إلغاء الاشتراك.
+    await releaseAll();
     await writeLog(env.DB, {
-      tool: TOOL_NAME,
-      type: 'unexpected_error',
-      notes: e.message || String(e),
-      extra: { result: 'error', stage: 'lookup', ...source, inventoryItemId, locationId, available, claimReleased: !!claimedTriggeredAt },
+      tool: TOOL_NAME, type: 'unexpected_error', notes: e.message || String(e),
+      extra: { result: 'error', stage: 'lookup', ...productBase, triggeredAt, claimReleased: claims.length > 0 },
     });
   }
+}
+
+// مقاس اترفض بـ 429/52x ⇒ طابور الإعادة (نفس سلوك v3.3.0/v3.4.0 بالحرف) — الحجز بيفضل.
+async function queueDeferredVariant(env, p, { triggeredAt, source }) {
+  let q = null, qErr = null;
+  try {
+    q = await enqueueRetry(env.DB, {
+      inventoryItemId: p.inventoryItemId, variationId: p.wordpressVariationId, variantId: p.variantId, sku: p.sku,
+      quantity: p.quantity, triggeredAt: triggeredAt || new Date().toISOString(),
+      claimed: !!p.claimedAt, lastError: p.deferNote, source,
+    });
+  } catch (e) { qErr = e; }
+
+  if (q?.queued) {
+    const unavail = p.deferType === 'wp_unavailable_queued';
+    await safeWriteLog(env.DB, {
+      tool: TOOL_NAME, type: unavail ? 'wp_unavailable_queued' : 'rate_limited', sku: p.sku, valueAfter: p.quantity,
+      notes: unavail
+        ? `الموقع مش متاح لحظيًا (${p.httpStatus ? 'HTTP ' + p.httpStatus : 'شبكة/timeout'}) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ١٥ دقيقة)`
+        : 'WordPress رفض بسبب سقف الاستضافة (429) — الحدث اتحفظ في طابور الإعادة وهيتبعت تلقائيًا في أقرب دورة (كل ١٥ دقيقة)',
+      extra: { result: 'warning', stage: 'write', ...p.base, retryAfterSec: p.retryAfterSec, httpStatus: p.httpStatus, queued: true, claimKept: !!p.claimedAt },
+    });
+    if (q.replaced) {
+      await safeWriteLog(env.DB, {
+        tool: TOOL_NAME, type: 'stale_event_skipped', sku: q.replaced.sku ?? p.sku,
+        notes: 'حدث أقدم كان في طابور الإعادة لنفس الـ variant وجه حدث أحدث — اتبدّل بالأحدث',
+        extra: { result: 'rejected', stage: 'lookup', ...p.base, replacedTriggeredAt: q.replaced.triggered_at },
+      });
+    }
+  } else if (qErr) {
+    // الطابور نفسه فشل — فشل واضح + إرجاع الحجز
+    if (p.claimedAt) await releaseClaim(env.DB, p.inventoryItemId, p.claimedAt, p.prevAt).catch(() => {});
+    await safeWriteLog(env.DB, {
+      tool: TOOL_NAME, type: 'wp_update_failed', sku: p.sku, valueAfter: p.quantity,
+      notes: `${p.deferNote} — وفشل حفظ الحدث في طابور الإعادة: ${qErr.message || qErr}`,
+      extra: { result: 'error', stage: 'write', ...p.base, claimReleased: !!p.claimedAt },
+    });
+  } else {
+    await safeWriteLog(env.DB, {
+      tool: TOOL_NAME, type: 'stale_event_skipped', sku: p.sku,
+      notes: 'فيه حدث أحدث لنفس الـ variant متخزّن في طابور الإعادة — الحدث ده أقدم، تم التجاهل',
+      extra: { result: 'rejected', stage: 'lookup', ...p.base },
+    });
+  }
+}
+
+// ── §DRAFT::processProductDraft ── كل مقاسات المنتج ٠ على شوبيفاي ⇒ مسودة على ووردبريس (الموقع بس — شوبيفاي ماتتلمسش).
+// الترتيب: المخزون الأول (نداء variation-stocks) وبعدين المسودة — والسيرفر بيتأكد بنفسه إن كل مقاسات المنتج
+// على الموقع ≤ ٠ قبل ما يعمل مسودة (stock_not_zero لو لأ) فمفيش منتج فيه مخزون بيتشال من الموقع غلط.
+// بيرجّع نص قصير للصف المضغوط (أو null).
+async function processProductDraft(env, c) {
+  const { productId, wpProductId, productBase, linked, triggeredAt, source, flushed, pendingCount, wlog } = c;
+  const key = PRODUCT_KEY_PREFIX + productId;
+  const variationIds = linked.map((v) => v.wpVarId);
+  const base = { origin: 'webhook', ...productBase, kind: 'draft', variationIds };
+  let claimedAt = null, prevAt = null;
+  if (triggeredAt) {
+    const cl = await claimIfNewer(env.DB, key, triggeredAt);
+    if (!cl.claimed) return 'stale';
+    claimedAt = triggeredAt; prevAt = cl.previousTriggeredAt;
+  }
+  const release = async () => { if (claimedAt) await releaseClaim(env.DB, key, claimedAt, prevAt).catch(() => {}); };
+  const queueIt = async (why, e) => {
+    const unavail = why === 'unavailable';
+    let q = null;
+    try {
+      q = await enqueueRetry(env.DB, {
+        inventoryItemId: key, variationId: wpProductId, variantId: productId, sku: null, quantity: 0,
+        triggeredAt: triggeredAt || new Date().toISOString(), claimed: !!claimedAt,
+        lastError: e?.message || why, source: { ...source, kind: 'draft', productId, total: 0, variationIds },
+      });
+    } catch (qe) { await release(); await wlog({ type: 'wp_update_failed', valueAfter: 0, notes: `فشل حفظ مسودة المنتج في الطابور: ${qe.message || qe}`, extra: { result: 'error', stage: 'write', ...base } }); return 'queue_failed'; }
+    if (q?.queued) {
+      await wlog({
+        type: unavail ? 'wp_unavailable_queued' : 'rate_limited', valueAfter: 0,
+        notes: `${unavail ? 'الموقع مش متاح لحظيًا' : 'WordPress رفض بسبب سقف الاستضافة (429)'} — مسودة المنتج (كل مقاساته ٠) اتحفظت في طابور الإعادة`,
+        extra: { result: 'warning', stage: 'write', ...base, queued: true, httpStatus: e?.httpStatus ?? null, retryAfterSec: e?.retryAfterSec ?? null },
+      });
+    }
+    return 'queued';
+  };
+
+  // نداء المخزون لسه واقع/مرفوض في نفس الحدث ⇒ مفيش نداء تاني على موقع بيرفض — المسودة للطابور
+  if (flushed.rateLimited) return queueIt(flushed.unavailable ? 'unavailable' : 'rate_limited', { message: 'الموقع رفض نداء المخزون في نفس الحدث' });
+
+  if (pendingCount) await sleep(WP_BATCH_GAP_MS);   // نداءين متتاليين مش متوازيين
+  let body;
+  try {
+    body = await wcSetProductStatus(env, [{ product_id: wpProductId, variation_ids: variationIds, status: 'draft', require_zero_stock: true }]);
+  } catch (e) {
+    if (e instanceof RateLimitError) return queueIt('rate_limited', e);
+    if (e instanceof WpUnavailableError) return queueIt('unavailable', e);
+    await release();
+    await wlog({ type: 'unexpected_error', valueAfter: 0, notes: `فشل نداء مسودة المنتج: ${e.message || e}`, extra: { result: 'error', stage: 'write', ...base, claimReleased: !!claimedAt } });
+    return 'error';
+  }
+  const item = body.results[0];
+  if (!item || Number(item.product_id) !== Number(wpProductId)) {
+    await release();
+    await wlog({ type: 'unexpected_error', valueAfter: 0, notes: 'رد product-status مش مطابق للمدخلات', extra: { result: 'error', stage: 'write', ...base, claimReleased: !!claimedAt } });
+    return 'error';
+  }
+  const r = interpretDraftResult(item, { base, total: 0, wpProductId, sku: linked[0]?.sku ?? null });
+  if (r.entry) await wlog(r.entry);
+  if (r.cache0) await writeSyncedQuantity(env.DB, key, 0);
+  if (r.failed) await release();
+  return item.status;
 }
 
 // ══════════════════════════════════════════════════════
@@ -1550,6 +1827,12 @@ const BULK_VARIANTS_QUERY = `
           id
           sku
           metafield(namespace: "custom", key: "wordpress_variation_id") { value }
+          product {
+            id
+            tracksInventory
+            totalInventory
+            metafield(namespace: "custom", key: "wordpress_id") { value }
+          }
           inventoryItem {
             id
             tracked
@@ -1622,6 +1905,7 @@ async function prepareBulkVariant(env, node, ctx) {
     pending: {
       variantId, inventoryItemId, sku, wordpressVariationId, quantity: available,
       base, log, release, wasLogged: () => logged,
+      cacheDb: env.DB,   // §SYNCED-CACHE — نجاح الشاملة بيحدّث «آخر كمية زامنّاها» (وإلا الويبهوك بعدها يتخطّى غلط)
     },
   };
 }
@@ -1732,12 +2016,15 @@ async function applyStockBatchResult(p, item) {
         notes: (typeof p.syncNote === 'function' ? p.syncNote() : p.syncNote) || 'تمّت مزامنة المخزون بنجاح (مزامنة شاملة)',
         extra: { result: 'success', stage: 'write', ...p.base, wcResult: item },
       });
+      if (p.cacheDb) await writeSyncedQuantity(p.cacheDb, p.inventoryItemId, p.quantity);   // §SYNCED-CACHE
       // الكتابة تمّت بس السجل فشل — الواجهة لازم تعرف الفرق
       return p.wasLogged() ? 'success' : 'warning';
 
     case 'unchanged':
       // 🔴 result='already' مش رفض ومش فشل: الحالة المستهدفة موجودة أصلاً.
       //    وهي **أكتر نتيجة متوقّعة** في الشاملة — لو اتحسبت فشل، أكتر رسالة تبقى أقلها إفادة.
+      if (p.cacheDb) await writeSyncedQuantity(p.cacheDb, p.inventoryItemId, p.quantity);   // §SYNCED-CACHE
+      if (p.quietUnchanged) return 'already';   // الويبهوك: صف واحد مضغوط للحدث كله (مش صف لكل مقاس)
       await p.log({
         type: 'no_stock_change_skipped',
         valueBefore: p.quantity,
@@ -1786,6 +2073,114 @@ async function applyStockBatchResult(p, item) {
   }
 }
 
+// ── §BULK-DRAFT::collectDraftCandidate ──
+// شوبيفاي بترجّع `product.totalInventory` (مجموع available لكل مقاسات المنتج — مربوطة وغير مربوطة، كل المواقع) و
+// `tracksInventory` مع كل variant، فمفيش تجميع بين الصفحات ولا استعلام زيادة: المنتج اللي مقاساته على صفحتين بيظهر
+// بنفس الإجمالي في الصفحتين. 🔴 `tracksInventory=false` ⇒ totalInventory=0 من غير ما يكون فيه «صفر حقيقي» ⇒ ممنوع مسودة.
+// 🔴 أي مقاس في الصفحة متتبّع وكميته > ٠ أو التتبّع عليه مقفول ⇒ المنتج مش مرشّح. والسيرفر بيتأكد من مخزون كل
+// مقاسات المنتج على الموقع بنفسه (stock_not_zero) — يعني مقاس على صفحة تانية لسه ماتزامنش مش بيتشال غلط.
+function collectDraftCandidate(drafts, node) {
+  const prod = node.product;
+  const pid = String(prod?.id || '').split('/').pop();   // GraphQL gid → رقم
+  if (!/^\d+$/.test(pid)) return;
+  let c = drafts.get(pid);
+  if (!c) {
+    const wpProductId = toPositiveInt(prod.metafield?.value);
+    const total = Number(prod.totalInventory);
+    c = { productId: pid, wpProductId, total, variationIds: [], sku: node.sku || null, blocked: false };
+    if (!wpProductId || prod.tracksInventory !== true || !Number.isFinite(total) || total > 0) c.blocked = true;
+    drafts.set(pid, c);
+  }
+  const qty = toQuantity((node.inventoryItem?.inventoryLevel?.quantities || []).find((q) => q.name === 'available')?.quantity);
+  if (node.inventoryItem?.tracked === false || qty === null || qty > 0) c.blocked = true;
+  const vid = toPositiveInt(node.metafield?.value);
+  if (vid) c.variationIds.push(vid);
+}
+
+// ── §BULK-DRAFT::runBulkDrafts ── كاش المنتج (product:<id>=٠) بيتخطّى · حارس الترتيب بنفس طابع الصفحة ·
+// نداءات product-status بدفعات ≤٢٠ متتالية · 429/52x ⇒ طابور الإعادة (نفس صف الويبهوك) بدل إعادة الصفحة.
+async function runBulkDrafts(env, drafts, ctx, stats) {
+  const { batchTag, startedAt, employee, afterStockCall } = ctx;
+  let list = [...drafts.values()].filter((c) => !c.blocked && c.variationIds.length);
+  if (!list.length) return;
+  let cache = new Map();
+  try { cache = await readSyncedQuantities(env.DB, list.map((c) => PRODUCT_KEY_PREFIX + c.productId)); } catch { /* fail-open */ }
+  list = list.filter((c) => { if (cache.get(PRODUCT_KEY_PREFIX + c.productId) === 0) { stats.cached++; return false; } return true; });
+
+  // حارس الترتيب: ويبهوك أحدث للمنتج اتعالج بعد بداية قراءة الصفحة ⇒ القراءة دي أقدم
+  const claimed = [];
+  for (const c of list) {
+    const key = PRODUCT_KEY_PREFIX + c.productId;
+    const cl = await claimIfNewer(env.DB, key, startedAt);
+    if (!cl.claimed) { stats.skipped++; continue; }
+    claimed.push({ ...c, key, prev: cl.previousTriggeredAt });
+  }
+  const releaseOne = (c) => releaseClaim(env.DB, c.key, startedAt, c.prev).catch(() => {});
+  const mkBase = (c) => ({
+    origin: 'bulk_sync', webhookId: batchTag, eventId: batchTag, kind: 'draft', productId: c.productId,
+    wordpressProductId: c.wpProductId, productTotal: c.total, variationIds: c.variationIds,
+  });
+  const wlog = (c, entry) => safeWriteLog(env.DB, { tool: TOOL_NAME, sku: c.sku, employee, ...entry });
+
+  for (let i = 0; i < claimed.length; i += WP_PRODUCT_STATUS_BATCH) {
+    const chunk = claimed.slice(i, i + WP_PRODUCT_STATUS_BATCH);
+    if (i > 0 || afterStockCall) await sleep(WP_BATCH_GAP_MS);   // نداءات متتالية مش متوازية
+    let body;
+    try {
+      body = await wcSetProductStatus(env, chunk.map((c) => ({ product_id: c.wpProductId, variation_ids: c.variationIds, status: 'draft', require_zero_stock: true })));
+    } catch (e) {
+      if (e instanceof RateLimitError || e instanceof WpUnavailableError) {
+        // الموقع بيرفض/واقع: الباقي (الدفعة دي وما بعدها) في الطابور والـ Cron بيكمّل — الحجز بيفضل
+        for (const c of claimed.slice(i)) {
+          try {
+            const q = await enqueueRetry(env.DB, {
+              inventoryItemId: c.key, variationId: c.wpProductId, variantId: c.productId, sku: null, quantity: 0,
+              triggeredAt: startedAt, claimed: true, lastError: e.message,
+              source: { webhookId: batchTag, eventId: batchTag, origin: 'bulk_sync', kind: 'draft', productId: c.productId, total: c.total, variationIds: c.variationIds },
+            });
+            if (q?.queued) {
+              const unavail = e instanceof WpUnavailableError;
+              await wlog(c, {
+                type: unavail ? 'wp_unavailable_queued' : 'rate_limited', valueAfter: c.total,
+                notes: `${unavail ? 'الموقع مش متاح لحظيًا' : 'WordPress رفض بسبب سقف الاستضافة (429)'} — مسودة المنتج اتحفظت في طابور الإعادة`,
+                extra: { result: 'warning', stage: 'write', ...mkBase(c), queued: true },
+              });
+              stats.queued++;
+            } else { stats.skipped++; }
+          } catch (qe) { await releaseOne(c); stats.failed++; }
+        }
+        return;
+      }
+      for (const c of chunk) {
+        await releaseOne(c);
+        await wlog(c, { type: 'unexpected_error', valueAfter: c.total, notes: `فشل نداء مسودة المنتجات: ${e.message || e}`, extra: { result: 'error', stage: 'write', ...mkBase(c) } });
+        stats.failed++;
+      }
+      continue;
+    }
+    for (let j = 0; j < chunk.length; j++) {
+      const c = chunk[j];
+      const item = body.results[j];
+      if (!item || Number(item.product_id) !== Number(c.wpProductId)) {
+        await releaseOne(c);
+        await wlog(c, { type: 'unexpected_error', valueAfter: c.total, notes: 'رد product-status مش مطابق للمدخلات', extra: { result: 'error', stage: 'write', ...mkBase(c) } });
+        stats.failed++;
+        continue;
+      }
+      try {
+        const r = interpretDraftResult(item, { base: mkBase(c), total: c.total, wpProductId: c.wpProductId, sku: c.sku });
+        if (r.entry) await wlog(c, r.entry);
+        if (r.cache0) await writeSyncedQuantity(env.DB, c.key, 0);
+        if (r.failed) { await releaseOne(c); stats.failed++; }
+        else if (item.status === 'drafted') stats.drafted++;
+        else stats.skipped++;
+        // stock_not_zero: مقاس لسه مستني على الموقع — بنرجّع الحجز عشان أي ويبهوك/شاملة جاية تحاول تاني
+        if (r.retryable) await releaseOne(c);
+      } catch (e) { await releaseOne(c); stats.failed++; }
+    }
+  }
+}
+
 // ── §BULK-SYNC::runBulkSyncPage ──
 async function runBulkSyncPage(env, cursor, employee = null) {
   // 🔴 LOCATION_ID **إلزامي** للشاملة (Step 5A ⑧): غيابه في الويبهوك بيلغي الحارس بصمت،
@@ -1809,12 +2204,14 @@ async function runBulkSyncPage(env, cursor, employee = null) {
   let deferred = 0;   // اتأجّلت بسبب 429 — مش error، ومش من مفردات result
 
   const pending = [];
+  const drafts = new Map();   // productId → مرشّح مسودة (§BULK-DRAFT)
   for (const edge of conn.edges) {
     scanned++;
     const node = edge.node;
     // مش مربوط بـ WooCommerce — تخطي صامت (من غير صف D1) عشان منغرقش السجل بآلاف not_linked_yet
     if (!node.metafield?.value) continue;
     linked++;
+    collectDraftCandidate(drafts, node);
     const prep = await prepareBulkVariant(env, node, { batchTag, startedAt, employee });
     if (prep.done) results[prep.done]++;
     else pending.push(prep.pending);
@@ -1827,8 +2224,16 @@ async function runBulkSyncPage(env, cursor, employee = null) {
   }
 
   const rateLimited = flushed.rateLimited;
+
+  // ── §BULK-DRAFT — مسودة المنتجات اللي كل مقاساتها ٠ (v3.7.0) ──
+  // لو الصفحة هتتعاد (429/موقع واقع) مفيش مسودات دلوقتي — بتحصل في الإعادة. ممنوع نداء تاني على موقع بيرفض.
+  const draftStats = { candidates: drafts.size, drafted: 0, skipped: 0, failed: 0, queued: 0, cached: 0 };
+  if (drafts.size && !rateLimited && String(env.DRAFT_ON_ZERO_STOCK ?? 'on').toLowerCase() !== 'off') {
+    await runBulkDrafts(env, drafts, { batchTag, startedAt, employee, afterStockCall: pending.length > 0 }, draftStats);
+  }
+
   return {
-    scanned, linked, results, deferred, rateLimited,
+    scanned, linked, results, deferred, rateLimited, drafts: draftStats,
     retryAfterSec: rateLimited ? (flushed.retryAfterSec ?? RATE_LIMIT_DEFAULT_RETRY_SEC) : null,
     throttleStatus, queryCost,
     // لو rateLimited: نفس cursor الصفحة دي (مش اللي بعدها) والواجهة تعيدها بعد الانتظار

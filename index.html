@@ -571,9 +571,10 @@ body.col-resizing { user-select: none; cursor: col-resize; }
   <div class="card">
     <h3>⚙️ كيف تعمل الأداة</h3>
     <p class="hint" style="margin-bottom:0;">
-      الـ Worker بيستقبل ويبهوك <code style="font-family:var(--font-mono);">inventory_levels/update</code> من شوبيفاي أوتوماتيك،
-      وبيزامن استوك أي variant عنده ربط بـ WooCommerce (metafield <code style="font-family:var(--font-mono);">custom.wordpress_variation_id</code>)
-      لحظة أي تغيير في المخزون. الشاشة دي مش محتاجة لتشغيل المزامنة العادية —
+      الـ Worker بيستقبل ويبهوك <code style="font-family:var(--font-mono);">products/update</code> من شوبيفاي أوتوماتيك،
+      وبيزامن استوك كل مقاس عنده ربط بـ WooCommerce (metafield <code style="font-family:var(--font-mono);">custom.wordpress_variation_id</code>)
+      لما كميته تتغيّر، ولو <b>كل مقاسات المنتج وصلت ٠</b> بيحوّل المنتج <b>مسودة على ووردبريس بس</b> (شوبيفاي ماتتلمسش).
+      الشاشة دي مش محتاجة لتشغيل المزامنة العادية —
       استخدمها بس للمزامنة الشاملة تحت، ولمتابعة السجل في التاب التاني.
     </p>
   </div>
@@ -582,7 +583,7 @@ body.col-resizing { user-select: none; cursor: col-resize; }
 <div class="card" id="retryQueueCard">
   <h3>⏳ طابور الإعادة</h3>
   <p class="hint">
-    أحداث الويبهوك اللي ووردبريس رفضها لحظيًا (سقف الاستضافة 429 أو الموقع واقع 52x) بتتحفظ هنا وبتتبعت تلقائيًا
+    أحداث الويبهوك (مقاسات + مسودات منتجات) اللي ووردبريس رفضها لحظيًا (سقف الاستضافة 429 أو الموقع واقع 52x) بتتحفظ هنا وبتتبعت تلقائيًا
     كل ١٥ دقيقة. الطابور الفاضي = كل حاجة اتزامنت. (استوك)
   </p>
   <div id="rqSummary" class="hint" style="font-weight:600;">جارٍ القراءة...</div>
@@ -745,7 +746,27 @@ body.col-resizing { user-select: none; cursor: col-resize; }
       <div class="eco-modal-body">
         <div class="cl-version-block">
           <div class="cl-version-row">
-            <span class="cl-ver-badge" id="clLatestVerBadge">v2.5.0</span>
+            <span class="cl-ver-badge" id="clLatestVerBadge">v2.7.0</span>
+            <span class="cl-ver-date">08-12-2026</span>
+          </div>
+          <ul class="cl-items">
+            <li class="cl-item"><span class="cl-tag new">جديد</span><span>المزامنة الشاملة بقت بتحوّل <b>المنتج لمسودة على ووردبريس</b> لو كل مقاساته ٠ — من غير استعلامات زيادة (إجمالي المنتج جاي مع نفس الصفحة)، ونداء <code>product-status</code> بدفعات ≤٢٠ بعد مزامنة المخزون، والمنتج اللي اتعالج بيتخطّى. ملخص النتيجة بيعرض عدد المسودات. Worker <code>v3.7.1</code>.</span></li>
+          </ul>
+        </div>
+        <div class="cl-version-block">
+          <div class="cl-version-row">
+            <span class="cl-ver-badge">v2.6.0</span>
+            <span class="cl-ver-date">08-12-2026</span>
+          </div>
+          <ul class="cl-items">
+            <li class="cl-item"><span class="cl-tag change">تغيير</span><span>الويبهوك بقى <code>products/update</code> بدل <code>inventory_levels/update</code> (Worker <code>v3.7.0</code>): الـ payload فيه المنتج كله، فمفيش نداء شوبيفاي خالص. المقاس اللي كميته ماتغيّرتش بيتخطّى (كاش «آخر كمية زامنّاها»)، وتعديل المنتج من غير تغيير مخزون = صف واحد <code>مطابق — مفيش تعديل</code>. الكمية = مجموع المواقع (المتجر عنده موقع واحد). <code>MIN_WORKER_VERSION</code> اترفعت لـ <code>3.7.0</code>.</span></li>
+            <li class="cl-item"><span class="cl-tag new">جديد</span><span><b>مسودة المنتج لو كل مقاساته ٠:</b> لما إجمالي <code>available</code> لكل المقاسات = ٠ بيتحوّل المنتج مسودة على ووردبريس (الموقع بس). نوعين جداد في السجل: <code>product_drafted</code> · <code>product_draft_skipped</code>. <b>لازم سنيپت <code>product-status</code> يتلصق على الموقع</b> (🩺 فحص النظام بيقولك). كل صف سجل دلوقتي فيه <code>extra.productTotal</code> (إجمالي مخزون المنتج).</span></li>
+            <li class="cl-item"><span class="cl-tag change">تغيير</span><span>كارت ⏳ طابور الإعادة بيفرّق «مقاس» عن «مسودة منتج».</span></li>
+          </ul>
+        </div>
+        <div class="cl-version-block">
+          <div class="cl-version-row">
+            <span class="cl-ver-badge">v2.5.0</span>
             <span class="cl-ver-date">07-12-2026</span>
           </div>
           <ul class="cl-items">
@@ -880,19 +901,20 @@ body.col-resizing { user-select: none; cursor: col-resize; }
             <h4>إزاي بتشتغل (من أول تغيير الاستوك)</h4>
             <ol>
               <li>الاستوك بيتغيّر على شوبيفاي (بيع · جرد · تعديل يدوي).</li>
-              <li>شوبيفاي بتبعت ويبهوك <code>inventory_levels/update</code> على
+              <li>أي تعديل على المنتج بيبعت ويبهوك <code>products/update</code> (فيه كل مقاسات المنتج وكمياتها) على
                   <code>POST /webhook</code>. الاشتراك مسجّل من <strong>Webhook Control Center</strong>
                   (عبر الـ API) — مش من داشبورد شوبيفاي، فمش هيظهر في
                   Settings → Notifications.</li>
               <li>الـ Worker بيتحقق من توقيع HMAC بـ <code>CLIENT_SECRET</code>، وبيرد
                   <code>200</code> فورًا قبل أي شغل (شوبيفاي بتدي ٥ ثواني بس).</li>
-              <li>حارس الموقع: أي حدث من موقع غير <code>LOCATION_ID</code> بيتتخطى.</li>
+              <li>الكمية في الويبهوك = <code>available</code> <strong>مجموع كل المواقع</strong> (المتجر عنده موقع واحد — 🩺 فحص النظام بيحذّرك لو اتفتح موقع تاني). المقاس اللي كميته ماتغيّرتش من آخر مزامنة بيتتخطى من غير نداء.</li>
               <li>حارس الترتيب: حدث أقدم من آخر حدث اتعالج لنفس الـ variant بيتتجاهل —
                   شوبيفاي مش بتضمن ترتيب التسليم.</li>
               <li>Triple-Check قبل أي كتابة: <strong>SKU</strong> يطابق +
                   <strong>GTIN</strong> يطابق الـ Variant ID +
                   <strong>WordPress Variation Id</strong> موجود — والتحقق بيحصل على سيرفر ووردبريس.</li>
               <li>الكتابة على WooCommerce <strong>بنداء واحد</strong> (<code>variation-stocks</code>)، وتسجيل صف في D1 بالنتيجة — نجحت · مطابقة أصلًا · اترفضت · فشلت.</li>
+              <li><strong>مسودة المنتج:</strong> لو إجمالي <code>available</code> لكل مقاسات المنتج = ٠ (والمنتج عليه <code>custom.wordpress_id</code>) ⇒ بعد مزامنة المخزون بيتحوّل <strong>مسودة على ووردبريس بس</strong>. السيرفر بيتأكد بنفسه إن كل مقاسات المنتج على الموقع ≤ ٠ وإن المنتج منشور، وإلا بيرفض (صف «⏭️ مسودة اتأجّلت»). <strong>مفيش رجوع تلقائي للنشر</strong> لما المخزون يرجع — ده يدوي. ممكن تتقفل من <code>DRAFT_ON_ZERO_STOCK=off</code>.</li>
               <li>لو ووردبريس رفض بـ <code>429</code> (سقف الاستضافة): الحدث <strong>بيتحفظ في طابور إعادة</strong> (صف ⏳ مؤجّل) وبيتبعت تلقائيًا في الدورة الجاية — كل ١٥ دقيقة. يعني الاستوك ممكن يتأخر شوية، بس مابيضيعش. بعد ٢٤ ساعة من غير نجاح بيتسجّل فشل نهائي.</li>
             </ol>
 
@@ -900,7 +922,7 @@ body.col-resizing { user-select: none; cursor: col-resize; }
             <ol>
               <li>الموظف بيضغط «ابدأ المزامنة الشاملة» ويأكّد في النافذة.</li>
               <li>الواجهة بتنده <code>bulk_sync_all</code> صفحة صفحة (٥٠ variant) بـ <code>cursor</code>.</li>
-              <li>الـ Worker بيقرا من شوبيفاي الـ <code>available</code> على <code>LOCATION_ID</code> + الـ metafield — اللي مش مربوط بيتخطّى من غير صف.</li>
+              <li>الـ Worker بيقرا من شوبيفاي الـ <code>available</code> على <code>LOCATION_ID</code> + الـ metafield + إجمالي مخزون المنتج — اللي مش مربوط بيتخطّى من غير صف. والمنتج اللي كل مقاساته ٠ بيتحوّل مسودة على ووردبريس بعد مزامنة الصفحة (<code>product-status</code>).</li>
               <li>نفس حراس الويبهوك: الكمية لازم رقم صالح (مش <code>null</code> ← مش تصفير)، حارس الترتيب، وTriple-Check (SKU + GTIN) على سيرفر ووردبريس.</li>
               <li>المربوطين بيتبعتوا على <code>variation-stocks</code> دفعات ≤٢٠ (نداء واحد لكل دفعة بدل نداءين لكل variant) والسيرفر بيرجّع نتيجة لكل variant.</li>
               <li>لو ووردبريس رفض بـ 429 فاضي (سقف الاستضافة): الدورة بتقف، الحجوزات بترجع، والواجهة بتستنى وتعيد <b>نفس الصفحة</b>.</li>
@@ -1068,7 +1090,7 @@ body.col-resizing { user-select: none; cursor: col-resize; }
 // ══════════════════════════════════════════════════════════════
 // §CONFIG
 // ══════════════════════════════════════════════════════════════
-const TOOL_VERSION = 'v2.5.0';
+const TOOL_VERSION = 'v2.7.0';
 
 // عدد الـ variants في صفحة المزامنة الشاملة وفي نداء ووردبريس الواحد — **للعرض في نافذة
 // التأكيد بس**. السلطة الحقيقية BULK_SYNC_PAGE_SIZE و WP_BATCH_SIZE في الـ Worker؛ لو اتغيّروا
@@ -1089,7 +1111,7 @@ const BULK_PAGE_GAP_MS = 1500;
 // Worker أقدم هيرجّع «action غير معروف» (400) أو يتجاهل rateLimited في صمت (429 يتحسب فشل).
 // ⚠️ صيانة: أي endpoint أو حقل جديد الصفحة تقراه → ارفع الرقم ده في نفس التسليم.
 // ⚠️ مالهاش أي علاقة بـ TOOL_VERSION — دي بتوصف أقل Worker مقبول، مش الصفحة.
-const MIN_WORKER_VERSION = '3.6.0';
+const MIN_WORKER_VERSION = '3.7.1';
 
 // الرابط ثابت مش سر ومش حقل إعدادات — html-builder Standards #28.
 // القيمة من CLAUDE.md بتاع الريبو.
@@ -1762,15 +1784,17 @@ const LOG_TYPE_META = {
   wp_variation_not_found: { label: '❌ Variation مش موجود',  cls: 'lt-bad',     desc: 'رقم الـ variation مش موجود على ووردبريس.' },
   variant_not_found:      { label: '❌ Variant مش موجود',    cls: 'lt-bad',     desc: 'مفيش variant على شوبيفاي للـ inventory item ده.' },
   wp_update_failed:       { label: '❌ فشل تحديث WordPress', cls: 'lt-bad',     desc: 'نداء الكتابة على ووردبريس رجع خطأ.' },
+  product_drafted:        { label: '📝 المنتج اتحوّل مسودة', cls: 'lt-good',    desc: 'كل مقاسات المنتج ٠ على شوبيفاي ⇒ اتحوّل لمسودة على ووردبريس (الموقع بس — شوبيفاي ماتلمسش).' },
+  product_draft_skipped:  { label: '⏭️ مسودة اتأجّلت',       cls: 'lt-neutral', desc: 'السيرفر رفض المسودة: فيه مقاس على الموقع لسه مخزونه > ٠، أو المقاسات مش تابعة للمنتج، أو المنتج مش موجود — المنتج فضل منشور (السبب في الملاحظات).' },
   location_skipped:       { label: '⚠️ موقع مختلف',          cls: 'lt-warn',    desc: 'الحدث من موقع غير LOCATION_ID — أو (شاملة) الـ variant مالوش مخزون على الموقع ده — اتتخطى.' },
   stale_event_skipped:    { label: '⏭️ حدث قديم — اتخطى',    cls: 'lt-neutral', desc: 'وصل حدث أقدم من آخر واحد اتعالج لنفس الـ variant — اتتجاهل بوعي.' },
   no_triggered_at_header: { label: 'ℹ️ بلا حارس ترتيب',      cls: 'lt-neutral', desc: 'شوبيفاي ما بعتتش X-Shopify-Triggered-At — مش خطأ.' },
-  empty_payload_bug:      { label: '⚠️ Payload ناقص',        cls: 'lt-warn',    desc: 'الحدث وصل من غير inventory_item_id أو من غير كمية صالحة.' },
+  empty_payload_bug:      { label: '⚠️ Payload ناقص',        cls: 'lt-warn',    desc: 'الحدث وصل من غير variants[] أو بكمية مقاس مش رقم صالح (مفيش تصفير).' },
   hmac_failed:            { label: '🔒 توقيع غلط',           cls: 'lt-bad',     desc: 'فشل التحقق من HMAC — سر التوقيع غلط أو الطلب مش من شوبيفاي.' },
   unexpected_error:       { label: '⚠️ خطأ غير متوقع',       cls: 'lt-warn',    desc: 'خطأ مش متوقّع أثناء المعالجة — التفاصيل في الملاحظات.' },
   rate_limited:           { label: '⏳ مؤجّل — سقف الاستضافة', cls: 'lt-warn',  desc: 'WordPress رفض بسبب سقف الاستضافة (429) — اتأجّل مش فشل. الشاملة: بتعيد الصفحة. الويبهوك: الحدث في طابور الإعادة وبيتبعت تلقائيًا كل ١٥ دقيقة.' },
   wp_unavailable_queued:  { label: '⏳ مؤجّل — الموقع مش متاح', cls: 'lt-warn',  desc: 'الموقع رجّع 52x/5xx أو فشل شبكة لحظيًا (زي 525) — اتأجّل مش فشل. الويبهوك: الحدث في طابور الإعادة وبيتبعت تلقائيًا كل ١٥ دقيقة. الشاملة: اتوقفت الدورة وتتعاد الصفحة.' },
-  no_stock_change_skipped:{ label: 'ℹ️ مطابق — مفيش تعديل',  cls: 'lt-neutral', desc: 'المزامنة الشاملة: الاستوك على ووردبريس مطابق لشوبيفاي فعلًا — مفيش حاجة اتكتبت.' },
+  no_stock_change_skipped:{ label: 'ℹ️ مطابق — مفيش تعديل',  cls: 'lt-neutral', desc: 'الاستوك على ووردبريس مطابق لشوبيفاي فعلًا — مفيش حاجة اتكتبت (الويبهوك: تعديل منتج من غير تغيير مخزون = صف واحد للحدث كله).' },
   quantity_unavailable:   { label: '⚠️ كمية مش متاحة',       cls: 'lt-warn',    desc: 'المزامنة الشاملة: الكمية مش رقم صالح أو تتبّع المخزون مقفول — اتوقفنا قبل الكتابة (مفيش تصفير).' },
   logs_deleted:           { label: '🗑 مسح سجلات',           cls: 'lt-neutral', desc: 'صف تدقيق: موظف مسح صفوف من السجل (العدد في الملاحظات).' },
   login:                  { label: '🔑 دخول',                cls: 'lt-neutral', desc: 'دخول موظف — مستثنى من السجل.' },
@@ -1877,11 +1901,12 @@ async function loadRetryQueue() {
     sum.textContent = `⏳ ${d.pending.toLocaleString('en-US')} مستني` + (ageH !== null ? ` · أقدم واحد من ${ageH} ساعة` : '')
       + ` · الحد: ${d.maxAttempts} محاولة أو ${d.maxAgeHours} ساعة`;
     const rows = (d.rows || []).map(r => `<tr>
+      <td>${r.kind === 'draft' ? '📝 مسودة منتج' : '📦 مقاس'}</td>
       <td>${esc(r.sku || '—')}</td><td>${esc(r.variation_id ?? '—')}</td>
-      <td>${esc(r.quantity)}</td><td>${esc(r.attempts)}</td>
+      <td>${r.kind === 'draft' ? '—' : esc(r.quantity)}</td><td>${esc(r.attempts)}</td>
       <td>${r.first_queued_at ? esc(formatDateTime(r.first_queued_at)) : '—'}</td>
       <td style="max-width:260px;overflow-wrap:anywhere;">${esc(r.last_error || '—')}</td></tr>`).join('');
-    box.innerHTML = `<table class="rq-table"><thead><tr><th>SKU</th><th>Variation</th><th>الكمية</th><th>محاولات</th><th>اتحفظ</th><th>آخر خطأ</th></tr></thead><tbody>${rows}</tbody></table>`
+    box.innerHTML = `<table class="rq-table"><thead><tr><th>النوع</th><th>SKU</th><th>Variation / منتج</th><th>الكمية</th><th>محاولات</th><th>اتحفظ</th><th>آخر خطأ</th></tr></thead><tbody>${rows}</tbody></table>`
       + (d.pending > (d.rows || []).length ? `<p class="hint">معروض أقدم ${(d.rows || []).length} من ${d.pending}.</p>` : '');
   } catch (e) {
     sum.textContent = '⚠️ تعذّر قراءة الطابور: ' + (e && e.message ? e.message : e);
@@ -1901,6 +1926,7 @@ let bulkScanned        = 0;
 let bulkLinked         = 0;
 // عدّادات النتايج المجمّعة من ردود الصفحات (مفردات constants §12)
 let bulkResults        = { success: 0, warning: 0, error: 0, rejected: 0, already: 0 };
+let bulkDrafts         = { drafted: 0, skipped: 0, failed: 0, queued: 0 };   // مسودات المنتجات (v2.7.0)
 let bulkDeferred       = 0;      // اللي لسه متأجّل بعد آخر محاولة (429) — مش من مفردات result
 let bulkWaits          = 0;      // عدد مرات الانتظار بسبب 429 في التشغيلة دي (معلومة للملخّص)
 // نقطة الاستئناف — state في متغيّر الجلسة، **مش** localStorage (يضيع مع refresh عن قصد)
@@ -1930,7 +1956,7 @@ async function startBulkSync() {
   bulkRunning = true; bulkStopRequested = false; bulkCursor = null;
   bulkPages = 0; bulkScanned = 0; bulkLinked = 0;
   bulkResults = { success: 0, warning: 0, error: 0, rejected: 0, already: 0 };
-  bulkDeferred = 0; bulkWaits = 0;
+  bulkDeferred = 0; bulkWaits = 0; bulkDrafts = { drafted: 0, skipped: 0, failed: 0, queued: 0 };
   bulkResume = { available: false, cursor: null };
   setUpdateLock(true);
   document.getElementById('bulkSyncIdle').style.display = 'none';
@@ -1988,6 +2014,9 @@ async function runBulkSyncLoop() {
       // اللي اتعالج قبل الـ429 جوّه الصفحة حقيقي ومتحسوب.
       if (res.results) {
         for (const k of Object.keys(bulkResults)) bulkResults[k] += res.results[k] || 0;
+      }
+      if (res.drafts) {
+        for (const k of Object.keys(bulkDrafts)) bulkDrafts[k] += res.drafts[k] || 0;
       }
 
       if (res.rateLimited) {
@@ -2054,6 +2083,7 @@ function bulkSummary() {
   // ⏳ المؤجّل بسبب 429 **مش فشل** — بيتعدّ لوحده، وبيتحسب مؤجّل فقط لو لسه ما اتكمّلش
   if (bulkDeferred) msg += ` · مؤجّل (سقف الاستضافة) ${n(bulkDeferred)} ⏳`;
   msg += '.';
+  if (bulkDrafts.drafted || bulkDrafts.queued || bulkDrafts.failed) msg += ` مسودات المنتجات (كل مقاساتها ٠): اتحوّل ${n(bulkDrafts.drafted)} 📝` + (bulkDrafts.queued ? ` · في الطابور ${n(bulkDrafts.queued)} ⏳` : '') + (bulkDrafts.failed ? ` · فشل ${n(bulkDrafts.failed)} ✗` : '') + '.';
   if (bulkWaits) msg += ` استنت تلقائيًا ${n(bulkWaits)} مرة بسبب سقف الاستضافة.`;
   if (r.error || r.rejected) msg += ' راجع تاب السجل للتفاصيل سطر بسطر.';
   return msg;

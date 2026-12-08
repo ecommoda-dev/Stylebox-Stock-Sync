@@ -2,10 +2,10 @@
 
 # Stylebox-Stock-Sync
 
-![version](https://img.shields.io/badge/version-v3.3.0-blue)
+![version](https://img.shields.io/badge/version-v3.7.1-blue)
 
 مزامنة المخزون Shopify → WooCommerce (`stylebox.online`) عن طريق ويبهوك
-`inventory_levels/update` + **مزامنة شاملة يدوية** (`bulk_sync_all`)، وواجهة بتابين: مزامنة المخزون وسجل كل عملية.
+`products/update` (من v3.7.0) + **مسودة المنتج على ووردبريس لو كل مقاساته ٠** + **مزامنة شاملة يدوية** (`bulk_sync_all`)، وواجهة بتابين: مزامنة المخزون وسجل كل عملية.
 
 > الاشتراك متسجّل من **Webhook Control Center** (عبر الـ API) — مش من
 > داشبورد شوبيفاي. يعني مش هيظهر في Settings → Notifications → Webhooks،
@@ -23,6 +23,7 @@ index.js       ← كود الـ Worker (مصدر النشر — Workers Builds)
 wrangler.toml  ← اسم الـ Worker + D1 binding + vars
 index.html     ← الواجهة (GitHub Pages) — تابين: مزامنة المخزون · سجل العمليات
 wordpress/variation-stocks-snippet.php ← سنيپت WPCode لـ endpoint الدفعات (بيتلصق **قبل** نشر الـ Worker)
+wordpress/product-status-snippet.php  ← سنيپت WPCode لـ endpoint المسودة (v3.7.0 — بيتلصق **قبل** نشر الـ Worker)
 log-values.json · check-log-values.mjs ← سجل قيم اللوج وفحصه
 test.mjs       ← اختبارات الـ Worker — `node test.mjs`
 check-html.mjs ← فحص بنية الواجهة — `node check-html.mjs`
