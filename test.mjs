@@ -253,7 +253,7 @@ const batchOk = (body, row = {}) => body.items.length === 0
 const statusOk = (body, row = {}) => body.items.length === 0
   ? new Response(JSON.stringify({ code: 'ec_bad_request' }), { status: 400 })
   : new Response(JSON.stringify({ success: true, results: body.items.map((it, index) => ({
-      index, product_id: it.product_id, status: 'drafted', ...row })) }), { status: 200 });
+      index, product_id: it.product_id, status: it.status === 'publish' ? 'published' : 'drafted', ...row })) }), { status: 200 });
 const legacyForbidden = () => { throw new Error('الـ endpoints القديمة (variation-stock/{id}) ممنوع الويبهوك ينادي عليها بعد v3.3.0'); };
 
 const healthyNet = () => ({
@@ -695,7 +695,7 @@ suite('١٧. المزامنة الشاملة (bulk_sync_all) — v3.2.0');
   check('diag: فيه فحص endpoint الدفعات وعدّى على 400', dj.checks.some(c => c.label === 'WooCommerce batch endpoint' && c.ok), JSON.stringify(dj.checks.filter(c => /batch/.test(c.label))));
   const cres = await worker.fetch(new Request('https://w/?action=get_config', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx);
   const cj = await cres.json();
-  check('get_config: version=3.7.1 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.7.1' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
+  check('get_config: version=3.8.0 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.8.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
 }
 
 suite('١٨. مسار الويبهوك v3.3.0 — نداء واحد + طابور إعادة لـ 429 + Cron');
@@ -1070,7 +1070,8 @@ suite('٢٤. «كل المقاسات ٠ ⇒ مسودة على ووردبريس»
 
   // ③ رجع فيه مخزون ⇒ الكاش بيتحدّث، ولو نزل ٠ تاني ⇒ مسودة جديدة
   await post(prod([V(31, 3101, 'Z / 40', 4, 4001), V(32, 3102, 'Z / 41', 0, 4002)]), { db: db1, headers: T(3) });
-  check('③restock: كاش المنتج اتحدّث لـ ٤ ومفيش مسودة', db1.cache.get(KEY) === 4 && !net.wpStatusCalls, JSON.stringify([...db1.cache]));
+  check('③restock: كاش المنتج اتحدّث لـ ٤ ونداء نشر (مش مسودة)', db1.cache.get(KEY) === 4 && net.wpStatusCalls === 1 && net.wpStatusBody.items[0].status === 'publish', JSON.stringify([...db1.cache, net.wpStatusBody]));
+  net.wpStatusCalls = 0;
   await post(prod(ZERO), { db: db1, headers: T(4) });
   check('③نزل ٠ تاني ⇒ مسودة جديدة', net.wpStatusCalls === 1, String(net.wpStatusCalls));
 
@@ -1269,6 +1270,123 @@ suite('٢٥. الشاملة + مسودة المنتج لو كل مقاساته �
   net.gql = page(many);
   await bulk(makeDB());
   check('⑪٢٥ منتج ⇒ نداءين مسودة (٢٠ + ٥)', net.wpStatusCalls === 2, String(net.wpStatusCalls));
+}
+
+// ══════════════════════════════════════════════════════
+suite('٢٦. رجوع المخزون ⇒ نشر المنتج تاني (v3.8.0)');
+{
+  const T = (n) => ({ 'X-Shopify-Triggered-At': `2026-12-08T13:${String(n).padStart(2, '0')}:00.000001Z` });
+  const V = (id, item, sku, qty, wp) => ({ id, item, sku, qty, wp });
+  const prod = (vs, o = {}) => productPayload({ variants: vs, ...o });
+  const ZERO = [V(31, 3101, 'Z / 40', 0, 4001), V(32, 3102, 'Z / 41', 0, 4002)];
+  const BACK = [V(31, 3101, 'Z / 40', 5, 4001), V(32, 3102, 'Z / 41', 0, 4002)];
+  const KEY = 'product:' + PRODUCT_ID;
+  const cron = async (db) => { ENV.DB = db; pending = []; await worker.scheduled({ cron: '*/15 * * * *' }, ENV, ctx); await Promise.all(pending); };
+
+  // ① مسودة ثم رجوع مخزون ⇒ نشر بنداء واحد بعد المخزون + كاش = الإجمالي + صف product_republished
+  net = healthyNet(); const db1 = makeDB();
+  await post(prod(ZERO), { db: db1, headers: T(1) });
+  const order = []; const ob = net.wpBatch, os = net.wpStatus;
+  net.wpBatch = (b) => { order.push('stock'); return ob(b); }; net.wpStatus = (b) => { order.push('status'); return os(b); };
+  net.wpStatusCalls = 0;
+  await post(prod(BACK), { db: db1, headers: T(2) });
+  const it = net.wpStatusBody?.items?.[0];
+  check('①المخزون الأول وبعدين النشر', order.join(',') === 'stock,status', order.join(','));
+  check('①body: publish + require_in_stock + product_id', it?.status === 'publish' && it.require_in_stock === true && it.product_id === 14000 && JSON.stringify(it.variation_ids) === '[4001,4002]', JSON.stringify(net.wpStatusBody));
+  const rp = db1.logs.find((l) => l.type === 'product_republished');
+  check('①صف product_republished (success) بـ productTotal=5 وkind=publish', rp?.extra?.result === 'success' && rp.extra.productTotal === 5 && rp.extra.kind === 'publish', JSON.stringify(rp));
+  check('①كاش المنتج = ٥', db1.cache.get(KEY) === 5, JSON.stringify([...db1.cache]));
+
+  // ② حدث تاني بنفس الحالة ⇒ مفيش نداء نشر (الكاش مش ٠)
+  net.wpStatusCalls = 0;
+  await post(prod(BACK), { db: db1, headers: T(3) });
+  check('②بعد النشر: صفر نداء status', !net.wpStatusCalls, String(net.wpStatusCalls));
+
+  // ③ منتج عمره ما اتحوّل مسودة (من غير كاش ٠) ⇒ مفيش نداء نشر أصلًا
+  net = healthyNet(); const db3 = makeDB();
+  await post(prod(BACK), { db: db3, headers: T(1) });
+  check('③منتج مفيهوش كاش ٠ ⇒ مفيش نداء نشر', !net.wpStatusCalls, String(net.wpStatusCalls));
+
+  // ④ السيرفر: stock_zero ⇒ skipped (rejected) ومفيش كاش جديد (يفضل ٠) وتتعاد بعدين
+  net = healthyNet(); const db4 = makeDB();
+  await post(prod(ZERO), { db: db4, headers: T(1) });
+  net.wpStatus = (b) => statusOk(b, { status: 'stock_zero' });
+  await post(prod(BACK), { db: db4, headers: T(2) });
+  check('④stock_zero ⇒ product_republish_skipped ومفيش كاش جديد', db4.logs.some((l) => l.type === 'product_republish_skipped' && l.extra.reason === 'stock_zero') && db4.cache.get(KEY) === 0, JSON.stringify([db4.logs.map((l) => l.type), [...db4.cache]]));
+
+  // ⑤ السيرفر: not_drafted_by_sync (مسودة يدوي) ⇒ مفيش نشر، والكاش بيتحدّث عشان ماتتعادش
+  net = healthyNet(); const db5 = makeDB();
+  await post(prod(ZERO), { db: db5, headers: T(1) });
+  net.wpStatus = (b) => statusOk(b, { status: 'not_drafted_by_sync' }); net.wpStatusCalls = 0;
+  await post(prod(BACK), { db: db5, headers: T(2) });
+  check('⑤not_drafted_by_sync ⇒ صف skipped والكاش ٥', db5.logs.some((l) => l.type === 'product_republish_skipped' && l.extra.reason === 'not_drafted_by_sync') && db5.cache.get(KEY) === 5, JSON.stringify([db5.logs.map((l) => l.type), [...db5.cache]]));
+  net.wpStatusCalls = 0;
+  await post(prod([V(31, 3101, 'Z / 40', 6, 4001), V(32, 3102, 'Z / 41', 0, 4002)]), { db: db5, headers: T(3) });
+  check('⑤ومش بيتعاد على الحدث اللي بعده', !net.wpStatusCalls, String(net.wpStatusCalls));
+
+  // ⑥ unchanged (منشور بالفعل) ⇒ مفيش صف والكاش بيتحدّث
+  net = healthyNet(); const db6 = makeDB();
+  await post(prod(ZERO), { db: db6, headers: T(1) });
+  net.wpStatus = (b) => statusOk(b, { status: 'unchanged' });
+  await post(prod(BACK), { db: db6, headers: T(2) });
+  check('⑥unchanged ⇒ مفيش صف republish والكاش ٥', !db6.logs.some((l) => /republish/.test(l.type)) && db6.cache.get(KEY) === 5, JSON.stringify([db6.logs.map((l) => l.type), [...db6.cache]]));
+
+  // ⑦ 429 على النشر ⇒ طابور kind=publish ثم الـ Cron بيفرّغه وبيكتب الكاش
+  net = healthyNet(); const db7 = makeDB();
+  await post(prod(ZERO), { db: db7, headers: T(1) });
+  net.wpStatus = () => new Response('', { status: 429 });
+  await post(prod(BACK), { db: db7, headers: T(2) });
+  const q7 = db7.retry.get(KEY);
+  check('⑦429 على النشر ⇒ صف طابور kind=publish بالإجمالي', !!q7 && JSON.parse(q7.source).kind === 'publish' && JSON.parse(q7.source).total === 5, JSON.stringify(q7));
+  net = healthyNet(); net.wpStatusCalls = 0;
+  await cron(db7);
+  check('⑦Cron: نداء publish واحد والصف اتمسح والكاش ٥', net.wpStatusCalls === 1 && net.wpStatusBody.items[0].status === 'publish' && !db7.retry.has(KEY) && db7.cache.get(KEY) === 5, JSON.stringify({ c: net.wpStatusCalls, b: net.wpStatusBody, q: db7.retry.size, k: db7.cache.get(KEY) }));
+  check('⑦Cron: صف product_republished بـ origin=retry_queue', db7.logs.some((l) => l.type === 'product_republished' && l.extra?.origin === 'retry_queue'), JSON.stringify(db7.logs.map((l) => [l.type, l.extra?.origin])));
+
+  // ⑧ Cron + stock_zero ⇒ الصف يفضل من غير سجل جديد
+  net = healthyNet(); const db8 = makeDB();
+  await post(prod(ZERO), { db: db8, headers: T(1) });
+  net.wpStatus = () => new Response('', { status: 429 });
+  await post(prod(BACK), { db: db8, headers: T(2) });
+  net = healthyNet(); net.wpStatus = (b) => statusOk(b, { status: 'stock_zero' }); const n8 = db8.logs.length;
+  await cron(db8);
+  check('⑧Cron + stock_zero: الصف فضل attempts=1 ومفيش سجل جديد', db8.retry.get(KEY)?.attempts === 1 && db8.logs.length === n8, JSON.stringify({ a: db8.retry.get(KEY)?.attempts, n: db8.logs.length - n8 }));
+
+  // ⑨ kill switch
+  net = healthyNet(); const db9 = makeDB();
+  await post(prod(ZERO), { db: db9, headers: T(1) });
+  ENV.REPUBLISH_ON_RESTOCK = 'off'; net.wpStatusCalls = 0;
+  await post(prod(BACK), { db: db9, headers: T(2) }); delete ENV.REPUBLISH_ON_RESTOCK;
+  check('⑨REPUBLISH_ON_RESTOCK=off ⇒ مفيش نشر والكاش اتحدّث', !net.wpStatusCalls && db9.cache.get(KEY) === 5, JSON.stringify([net.wpStatusCalls, [...db9.cache]]));
+
+  // ⑩ الشاملة: منتج كاشه ٠ وإجماليه > ٠ ⇒ نشر · منتج من غير كاش ⇒ مفيش نداء
+  const pnode = (vid, sku, wp, { qty = 0, prod: pr = 501, wpProd = 14000, total = 0 } = {}) => ({ node: {
+    id: `gid://shopify/ProductVariant/${vid}`, sku, metafield: wp ? { value: String(wp) } : null,
+    product: { id: `gid://shopify/Product/${pr}`, tracksInventory: true, totalInventory: total, metafield: wpProd ? { value: String(wpProd) } : null },
+    inventoryItem: { id: `gid://shopify/InventoryItem/${vid}9`, tracked: true, inventoryLevel: { quantities: [{ name: 'available', quantity: qty }] } },
+  } });
+  const page = (edges) => () => new Response(JSON.stringify({ data: { productVariants: { pageInfo: { hasNextPage: false, endCursor: null }, edges } } }), { status: 200 });
+  const bulk = async (db) => {
+    const res = await worker.fetch(new Request('https://w/?action=bulk_sync_all', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: db }, ctx);
+    return { body: await res.json(), logs: db.logs };
+  };
+  net = healthyNet(); const db10 = makeDB(); db10.cache.set('product:501', 0);
+  net.gql = page([pnode(1, 'P / 40', 6001, { qty: 4, total: 4 }), pnode(2, 'P / 41', 6002, { qty: 0, total: 4 })]);
+  const r10 = await bulk(db10);
+  check('⑩الشاملة: كاش ٠ + إجمالي ٤ ⇒ نداء publish واحد + republished=1', net.wpStatusCalls === 1 && net.wpStatusBody.items[0].status === 'publish' && JSON.stringify(net.wpStatusBody.items[0].variation_ids) === '[6001,6002]' && r10.body.drafts.republished === 1, JSON.stringify([net.wpStatusBody, r10.body.drafts]));
+  check('⑩الشاملة: product_republished بـ origin=bulk_sync والكاش ٤', r10.logs.some((l) => l.type === 'product_republished' && l.extra.origin === 'bulk_sync') && db10.cache.get('product:501') === 4, JSON.stringify([...db10.cache]));
+  net = healthyNet(); const db11 = makeDB();
+  net.gql = page([pnode(1, 'P / 40', 6001, { qty: 4, total: 4 })]);
+  await bulk(db11);
+  check('⑪الشاملة: منتج من غير كاش ٠ ⇒ مفيش نداء status', !net.wpStatusCalls, String(net.wpStatusCalls));
+  net = healthyNet(); const db12 = makeDB(); db12.cache.set('product:501', 0);
+  net.gql = page([pnode(1, 'P / 40', 6001, { qty: 4, total: 4 })]); ENV.REPUBLISH_ON_RESTOCK = 'off';
+  await bulk(db12); delete ENV.REPUBLISH_ON_RESTOCK;
+  check('⑫الشاملة + REPUBLISH_ON_RESTOCK=off ⇒ مفيش نداء', !net.wpStatusCalls);
+  net = healthyNet(); const db13 = makeDB(); db13.cache.set('product:501', 0);
+  net.wpStatus = () => new Response('', { status: 429 }); net.gql = page([pnode(1, 'P / 40', 6001, { qty: 4, total: 4 })]);
+  const r13 = await bulk(db13);
+  check('⑬الشاملة + 429 على النشر ⇒ طابور kind=publish والصفحة كملت', JSON.parse(db13.retry.get('product:501')?.source || '{}').kind === 'publish' && r13.body.drafts.queued === 1 && r13.body.rateLimited === false, JSON.stringify([r13.body.drafts, [...db13.retry.keys()]]));
 }
 
 // ══════════════════════════════════════════════════════

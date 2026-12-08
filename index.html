@@ -746,7 +746,16 @@ body.col-resizing { user-select: none; cursor: col-resize; }
       <div class="eco-modal-body">
         <div class="cl-version-block">
           <div class="cl-version-row">
-            <span class="cl-ver-badge" id="clLatestVerBadge">v2.7.0</span>
+            <span class="cl-ver-badge" id="clLatestVerBadge">v2.8.0</span>
+            <span class="cl-ver-date">08-12-2026</span>
+          </div>
+          <ul class="cl-items">
+            <li class="cl-item"><span class="cl-tag new">جديد</span><span><b>النشر التاني لما المخزون يرجع:</b> منتج الأداة حوّلته مسودة وإجمالي مخزونه بقى &gt; ٠ ⇒ بيتنشر تاني على ووردبريس (ويبهوك + شاملة + طابور إعادة). السيرفر بينشر بس اللي اتعمل مسودة من الأداة. نوعين جداد في السجل: <code>product_republished</code> · <code>product_republish_skipped</code>. <b>لازم سنيپت <code>product-status</code> v1.1.0 يتلصق.</b> Worker <code>v3.8.0</code>.</span></li>
+          </ul>
+        </div>
+        <div class="cl-version-block">
+          <div class="cl-version-row">
+            <span class="cl-ver-badge">v2.7.0</span>
             <span class="cl-ver-date">08-12-2026</span>
           </div>
           <ul class="cl-items">
@@ -914,7 +923,7 @@ body.col-resizing { user-select: none; cursor: col-resize; }
                   <strong>GTIN</strong> يطابق الـ Variant ID +
                   <strong>WordPress Variation Id</strong> موجود — والتحقق بيحصل على سيرفر ووردبريس.</li>
               <li>الكتابة على WooCommerce <strong>بنداء واحد</strong> (<code>variation-stocks</code>)، وتسجيل صف في D1 بالنتيجة — نجحت · مطابقة أصلًا · اترفضت · فشلت.</li>
-              <li><strong>مسودة المنتج:</strong> لو إجمالي <code>available</code> لكل مقاسات المنتج = ٠ (والمنتج عليه <code>custom.wordpress_id</code>) ⇒ بعد مزامنة المخزون بيتحوّل <strong>مسودة على ووردبريس بس</strong>. السيرفر بيتأكد بنفسه إن كل مقاسات المنتج على الموقع ≤ ٠ وإن المنتج منشور، وإلا بيرفض (صف «⏭️ مسودة اتأجّلت»). <strong>مفيش رجوع تلقائي للنشر</strong> لما المخزون يرجع — ده يدوي. ممكن تتقفل من <code>DRAFT_ON_ZERO_STOCK=off</code>.</li>
+              <li><strong>مسودة المنتج:</strong> لو إجمالي <code>available</code> لكل مقاسات المنتج = ٠ (والمنتج عليه <code>custom.wordpress_id</code>) ⇒ بعد مزامنة المخزون بيتحوّل <strong>مسودة على ووردبريس بس</strong>. السيرفر بيتأكد بنفسه إن كل مقاسات المنتج على الموقع ≤ ٠ وإن المنتج منشور، وإلا بيرفض (صف «⏭️ مسودة اتأجّلت»). <strong>v2.8.0:</strong> لما المخزون يرجع (إجمالي > ٠) والمنتج كان مسودة بسبب الأداة بتنشره تاني تلقائي — منتج اتعمل مسودة يدوي مابيتنشرش. ممكن تتقفل: <code>DRAFT_ON_ZERO_STOCK=off</code> (مسودة) · <code>REPUBLISH_ON_RESTOCK=off</code> (نشر).</li>
               <li>لو ووردبريس رفض بـ <code>429</code> (سقف الاستضافة): الحدث <strong>بيتحفظ في طابور إعادة</strong> (صف ⏳ مؤجّل) وبيتبعت تلقائيًا في الدورة الجاية — كل ١٥ دقيقة. يعني الاستوك ممكن يتأخر شوية، بس مابيضيعش. بعد ٢٤ ساعة من غير نجاح بيتسجّل فشل نهائي.</li>
             </ol>
 
@@ -1090,7 +1099,7 @@ body.col-resizing { user-select: none; cursor: col-resize; }
 // ══════════════════════════════════════════════════════════════
 // §CONFIG
 // ══════════════════════════════════════════════════════════════
-const TOOL_VERSION = 'v2.7.0';
+const TOOL_VERSION = 'v2.8.0';
 
 // عدد الـ variants في صفحة المزامنة الشاملة وفي نداء ووردبريس الواحد — **للعرض في نافذة
 // التأكيد بس**. السلطة الحقيقية BULK_SYNC_PAGE_SIZE و WP_BATCH_SIZE في الـ Worker؛ لو اتغيّروا
@@ -1111,7 +1120,7 @@ const BULK_PAGE_GAP_MS = 1500;
 // Worker أقدم هيرجّع «action غير معروف» (400) أو يتجاهل rateLimited في صمت (429 يتحسب فشل).
 // ⚠️ صيانة: أي endpoint أو حقل جديد الصفحة تقراه → ارفع الرقم ده في نفس التسليم.
 // ⚠️ مالهاش أي علاقة بـ TOOL_VERSION — دي بتوصف أقل Worker مقبول، مش الصفحة.
-const MIN_WORKER_VERSION = '3.7.1';
+const MIN_WORKER_VERSION = '3.8.0';
 
 // الرابط ثابت مش سر ومش حقل إعدادات — html-builder Standards #28.
 // القيمة من CLAUDE.md بتاع الريبو.
@@ -1785,6 +1794,8 @@ const LOG_TYPE_META = {
   variant_not_found:      { label: '❌ Variant مش موجود',    cls: 'lt-bad',     desc: 'مفيش variant على شوبيفاي للـ inventory item ده.' },
   wp_update_failed:       { label: '❌ فشل تحديث WordPress', cls: 'lt-bad',     desc: 'نداء الكتابة على ووردبريس رجع خطأ.' },
   product_drafted:        { label: '📝 المنتج اتحوّل مسودة', cls: 'lt-good',    desc: 'كل مقاسات المنتج ٠ على شوبيفاي ⇒ اتحوّل لمسودة على ووردبريس (الموقع بس — شوبيفاي ماتلمسش).' },
+  product_republished:    { label: '🟢 المنتج اتنشر تاني',   cls: 'lt-good',    desc: 'رجع مخزون لمنتج كان مسودة بسبب الأداة ⇒ اتنشر تاني على ووردبريس (الموقع بس).' },
+  product_republish_skipped: { label: '⏭️ نشر اتأجّل',      cls: 'lt-neutral', desc: 'السيرفر رفض النشر التاني: مقاسات الموقع لسه ماتزامنتش، أو المنتج مسودة يدوي (مش من الأداة)، أو مقاسات مش تابعة للمنتج — فضل مسودة (السبب في الملاحظات).' },
   product_draft_skipped:  { label: '⏭️ مسودة اتأجّلت',       cls: 'lt-neutral', desc: 'السيرفر رفض المسودة: فيه مقاس على الموقع لسه مخزونه > ٠، أو المقاسات مش تابعة للمنتج، أو المنتج مش موجود — المنتج فضل منشور (السبب في الملاحظات).' },
   location_skipped:       { label: '⚠️ موقع مختلف',          cls: 'lt-warn',    desc: 'الحدث من موقع غير LOCATION_ID — أو (شاملة) الـ variant مالوش مخزون على الموقع ده — اتتخطى.' },
   stale_event_skipped:    { label: '⏭️ حدث قديم — اتخطى',    cls: 'lt-neutral', desc: 'وصل حدث أقدم من آخر واحد اتعالج لنفس الـ variant — اتتجاهل بوعي.' },
@@ -1926,7 +1937,7 @@ let bulkScanned        = 0;
 let bulkLinked         = 0;
 // عدّادات النتايج المجمّعة من ردود الصفحات (مفردات constants §12)
 let bulkResults        = { success: 0, warning: 0, error: 0, rejected: 0, already: 0 };
-let bulkDrafts         = { drafted: 0, skipped: 0, failed: 0, queued: 0 };   // مسودات المنتجات (v2.7.0)
+let bulkDrafts         = { drafted: 0, republished: 0, skipped: 0, failed: 0, queued: 0 };   // مسودات المنتجات (v2.8.0)
 let bulkDeferred       = 0;      // اللي لسه متأجّل بعد آخر محاولة (429) — مش من مفردات result
 let bulkWaits          = 0;      // عدد مرات الانتظار بسبب 429 في التشغيلة دي (معلومة للملخّص)
 // نقطة الاستئناف — state في متغيّر الجلسة، **مش** localStorage (يضيع مع refresh عن قصد)
@@ -1956,7 +1967,7 @@ async function startBulkSync() {
   bulkRunning = true; bulkStopRequested = false; bulkCursor = null;
   bulkPages = 0; bulkScanned = 0; bulkLinked = 0;
   bulkResults = { success: 0, warning: 0, error: 0, rejected: 0, already: 0 };
-  bulkDeferred = 0; bulkWaits = 0; bulkDrafts = { drafted: 0, skipped: 0, failed: 0, queued: 0 };
+  bulkDeferred = 0; bulkWaits = 0; bulkDrafts = { drafted: 0, republished: 0, skipped: 0, failed: 0, queued: 0 };
   bulkResume = { available: false, cursor: null };
   setUpdateLock(true);
   document.getElementById('bulkSyncIdle').style.display = 'none';
@@ -2083,6 +2094,7 @@ function bulkSummary() {
   // ⏳ المؤجّل بسبب 429 **مش فشل** — بيتعدّ لوحده، وبيتحسب مؤجّل فقط لو لسه ما اتكمّلش
   if (bulkDeferred) msg += ` · مؤجّل (سقف الاستضافة) ${n(bulkDeferred)} ⏳`;
   msg += '.';
+  if (bulkDrafts.republished) msg += ` اتنشر تاني (رجع مخزون): ${n(bulkDrafts.republished)} 🟢.`;
   if (bulkDrafts.drafted || bulkDrafts.queued || bulkDrafts.failed) msg += ` مسودات المنتجات (كل مقاساتها ٠): اتحوّل ${n(bulkDrafts.drafted)} 📝` + (bulkDrafts.queued ? ` · في الطابور ${n(bulkDrafts.queued)} ⏳` : '') + (bulkDrafts.failed ? ` · فشل ${n(bulkDrafts.failed)} ✗` : '') + '.';
   if (bulkWaits) msg += ` استنت تلقائيًا ${n(bulkWaits)} مرة بسبب سقف الاستضافة.`;
   if (r.error || r.rejected) msg += ' راجع تاب السجل للتفاصيل سطر بسطر.';

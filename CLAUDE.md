@@ -2,14 +2,14 @@
 
 # مزامنة المخزون Shopify → WooCommerce (`Stylebox-Stock-Sync`)
 
-![version](https://img.shields.io/badge/version-v3.7.1-blue)
+![version](https://img.shields.io/badge/version-v3.8.0-blue)
 
 **بتعمل إيه:** مستقبِل ويبهوك `products/update` من Shopify (من v3.7.0 — قبلها `inventory_levels/update`) — بيعمل
 Triple-Check (SKU + GTIN + WordPress Variation Id) وبيحدّث استوك الـ variation
 على `stylebox.online`. والواجهة (تابين): **«📦 مزامنة المخزون»** — شريط الحالة + **مزامنة شاملة يدوية**
 (`bulk_sync_all`، **جديد v3.2.0**) — و**«📜 سجل العمليات»** (+ زرار **🚨 مسح السجلات** — v3.6.0).
 **مين بيستخدمها:** مخزن · إدارة (السجل + المزامنة الشاملة)
-**الإصدار:** Worker `v3.7.1` (`?action=get_config`) · الواجهة `v2.7.0` (شريحة النسخة في الهيدر)
+**الإصدار:** Worker `v3.8.0` (`?action=get_config`) · الواجهة `v2.8.0` (شريحة النسخة في الهيدر)
 
 > 🔴 **العقد اتغيّر 21-11-2026:** الواجهة كانت «قراءة فقط» ومكتوب كده في نافذة «عن الأداة». من v2.2.0
 > فيها **زرار كتابة واحد** (المزامنة الشاملة) بطلب صريح من أحمد — اتوثّق هنا وفي «عن الأداة» **قبل** النشر.
@@ -146,6 +146,7 @@ type  : synced · not_linked_yet · sku_mismatch · gtin_mismatch ·
         rate_limited · no_stock_change_skipped · quantity_unavailable   ← (٣ جداد v3.2.0 — المزامنة الشاملة)
         logs_deleted   ← (v3.6.0 — صف تدقيق لكل عملية مسح من الواجهة)
         product_drafted · product_draft_skipped   ← (v3.7.0 — مسودة المنتج لو كل مقاساته ٠)
+        product_republished · product_republish_skipped   ← (v3.8.0 — نشر المنتج تاني لما المخزون يرجع)
         wp_unavailable_queued   ← (v3.4.0 — الموقع واقع لحظيًا: 52x/5xx/شبكة ⇒ طابور)
 ```
 
@@ -235,7 +236,7 @@ SELECT type, json_extract(extra,'$.origin') AS origin, COUNT(*) AS n, MAX(timest
 - **endpoint ووردبريس جديد:** `wordpress/product-status-snippet.php` (`POST ecommoda/v1/product-status`) — لازم يتلصق **قبل** النشر. 🩺 diag بيفحصه (400 = شغّال، 404 = لسه).
 
 ⚠️ **حدود معروفة (قرار/تنبيه):**
-- **مفيش رجوع تلقائي للنشر** لما المخزون يرجع — الـ Worker مابيعملش republish (يدوي، أو قرار منتج جديد).
+- ✅ **اتقفل في v3.8.0:** الرجوع التلقائي للنشر موجود — شوف «النشر التاني» تحت. (كان: مفيش republish.)
 - **أول لمس لمنتج كل مقاساته ٠ بيحوّله مسودة** (حتى لو كان منشور من زمان) — ده المطلوب، بس اعرف إن أول موجة تعديلات بعد النشر ممكن تسوّد منتجات قديمة صفرية.
 - **الشاملة بتعمل مسودة كمان (v3.7.1)** — شوف تحت.
 - ما اتفحصش: مقاسات مربوطة جوّه منتج من غير `custom.wordpress_id` على مستوى المنتج (الفلتر هيمنعها) — أحمد تنازل عن الفحص.
@@ -248,6 +249,22 @@ SELECT type, json_extract(extra,'$.origin') AS origin, COUNT(*) AS n, MAX(timest
 ```sql
 SELECT type, json_extract(extra,'$.result') AS result, COUNT(*) AS n, MAX(timestamp) AS last_ts FROM logs WHERE tool = 'wp_stock_sync' AND json_extract(extra,'$.origin') = 'webhook' AND json_extract(extra,'$.topic') = 'products/update' GROUP BY type, result ORDER BY n DESC;
 SELECT timestamp, sku, type, json_extract(extra,'$.productTotal') AS total, notes FROM logs WHERE tool = 'wp_stock_sync' AND type IN ('product_drafted','product_draft_skipped') ORDER BY id DESC LIMIT 50;
+```
+
+## 🟢 النشر التاني لما المخزون يرجع (v3.8.0 · 08-12-2026)
+
+**القرار (أحمد):** المنتج اللي الأداة حوّلته مسودة بيرجع **Published** على ووردبريس أول ما إجمالي مخزونه يبقى > ٠.
+
+- **الشرط في الـ Worker:** كاش المنتج `product:<id>` = ٠ (يعني الأداة عالجته مسودة/كان مش منشور) **و** الإجمالي > ٠ ⇒ بعد نداء المخزون، نداء `product-status` واحد بـ `status:'publish'` + `require_in_stock:true`. منتج مالوش كاش ٠ ⇒ **صفر نداء**.
+- **السيرفر (آخر خط دفاع)، سنيپت `product-status` v1.1.0:** المنتج لازم **مسودة** (غير كده `unchanged`) + عليه علامة meta `_ec_drafted_by_stock_sync` (بتتكتب وقت المسودة من الأداة) وإلا `not_drafted_by_sync` — **مسودة يدوي ماتتنشرش أبدًا** + مقاس واحد على الأقل فيه مخزون على الموقع وإلا `stock_zero`. بعد النشر العلامة بتتشال.
+- ⚠️ **المنتجات اللي اتحوّلت مسودة قبل v3.8.0 مالهاش العلامة** ⇒ مش بتتنشر تلقائي (صف `product_republish_skipped` بـ `reason=not_drafted_by_sync` مرة واحدة والكاش بيتحدّث). نشرها يدوي مرة واحدة.
+- **نتايج وأنواع سجل:** `published` ⇒ `product_republished` (success) · `unchanged` ⇒ بدون صف · `not_drafted_by_sync`/`variation_mismatch`/`not_found` ⇒ `product_republish_skipped` · `stock_zero` ⇒ `product_republish_skipped` + الصف يفضل في الطابور (الموقع لسه ماتزامنش) · `save_failed`/`bad_request` ⇒ `wp_update_failed`. بعد النجاح كاش المنتج = الإجمالي (>٠) فالمسودة الجاية تتفتح من جديد.
+- **الطابور:** نفس صف `product:<id>` بـ `source.kind='publish'` و`source.total`؛ الـ Cron بيفرّغه بعد المقاسات. **الشاملة:** نفس منطق الويبهوك (مرشّح نشر = إجمالي `totalInventory` > ٠ وكاش المنتج ٠)، `drafts.republished` في الرد، والواجهة بتعرضه.
+- **kill switch:** `REPUBLISH_ON_RESTOCK = "off"` في `wrangler.toml` (مستقل عن `DRAFT_ON_ZERO_STOCK`). `get_config` بيرجّع `republishOnRestock`.
+- **ترتيب النشر:** ١) الصق `wordpress/product-status-snippet.php` v1.1.0 مكان route `product-status` في سنيپت WPCode 22056 ٢) نشر الـ Worker + الواجهة ٣) 🩺 فحص النظام.
+
+```sql
+SELECT timestamp, sku, type, json_extract(extra,'$.origin') AS origin, json_extract(extra,'$.reason') AS reason, notes FROM logs WHERE tool = 'wp_stock_sync' AND type IN ('product_republished','product_republish_skipped') ORDER BY id DESC LIMIT 50;
 ```
 
 ## 📌 07-12-2026 (جلسة تانية) — Worker v3.6.0 · الواجهة v2.5.0
@@ -532,7 +549,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 > `ecommoda-constants` v6.0.1: الرقم من بصمة `Stylebox-Price-Sync` (19-11-2026) — ماتقرتش المهارة نفسها في جلسة 21-11، والمفردات (§12) المستخدمة هنا هي نفس اللي في الأسعار.
 > `shopify-webhook-helper` v1.0.0: ماتلمسش مسار الويبهوك في الجولة دي (غير إضافة `result`/`stage` على الصفوف) — الرقم مش متراجع.
 
-آخر مطابقة: 08-12-2026 · `index.js` v3.7.1 · `index.html` v2.7.0
+آخر مطابقة: 08-12-2026 · `index.js` v3.8.0 · `index.html` v2.8.0
 
 🔴 معلّقة:
 - ✅ **سنيپت `variation-stocks` اتلصق وشغّال** (🩺 فحص النظام 30-11-2026: `WooCommerce batch endpoint ✅ — 400 على items فاضية`). ⚠️ **ومن v3.3.0 الويبهوك نفسه بيعتمد عليه** — لو اتشال من الموقع كل حدث بيفشل `unexpected_error` (برسالة بتسمّي الـ endpoint).
@@ -620,6 +637,6 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 - **إعادة تسمية الـ Worker** مؤجَّلة بقرار المشروع (§1 قرار ٦).
 
 
-آخر تحديث: 08-12-2026 — v3.7.1: المسودة في المزامنة الشاملة (إجمالي المنتج من `totalInventory`). · 08-12-2026 — v3.7.0: الويبهوك `products/update` + كاش آخر كمية + مسودة المنتج لو كل مقاساته ٠ + `product-status` على ووردبريس + الواجهة v2.6.0. · 07-12-2026 — v3.6.0: زرار 🚨 مسح السجلات + `delete_logs` + الاسم «مزامنة المخزون». · 07-12-2026 — v3.5.0: Cron ١٥ دقيقة + خنق `not_linked_yet` ٢٤ س + شيل السر القديم + كارت الطابور في الواجهة v2.3.0. · 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
+آخر تحديث: 08-12-2026 — v3.8.0: نشر المنتج تاني لما المخزون يرجع (ويبهوك + شاملة + طابور) + `REPUBLISH_ON_RESTOCK`. · 08-12-2026 — v3.7.1: المسودة في المزامنة الشاملة (إجمالي المنتج من `totalInventory`). · 08-12-2026 — v3.7.0: الويبهوك `products/update` + كاش آخر كمية + مسودة المنتج لو كل مقاساته ٠ + `product-status` على ووردبريس + الواجهة v2.6.0. · 07-12-2026 — v3.6.0: زرار 🚨 مسح السجلات + `delete_logs` + الاسم «مزامنة المخزون». · 07-12-2026 — v3.5.0: Cron ١٥ دقيقة + خنق `not_linked_yet` ٢٤ س + شيل السر القديم + كارت الطابور في الواجهة v2.3.0. · 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
 
 </div>
