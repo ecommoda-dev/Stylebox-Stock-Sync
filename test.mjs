@@ -695,7 +695,7 @@ suite('١٧. المزامنة الشاملة (bulk_sync_all) — v3.2.0');
   check('diag: فيه فحص endpoint الدفعات وعدّى على 400', dj.checks.some(c => c.label === 'WooCommerce batch endpoint' && c.ok), JSON.stringify(dj.checks.filter(c => /batch/.test(c.label))));
   const cres = await worker.fetch(new Request('https://w/?action=get_config', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx);
   const cj = await cres.json();
-  check('get_config: version=3.7.0 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.7.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
+  check('get_config: version=3.7.1 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.7.1' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
 }
 
 suite('١٨. مسار الويبهوك v3.3.0 — نداء واحد + طابور إعادة لـ 429 + Cron');
@@ -1182,6 +1182,93 @@ suite('٢٤. «كل المقاسات ٠ ⇒ مسودة على ووردبريس»
   net.wpStatus = () => new Response('{"code":"rest_no_route"}', { status: 404 });
   const dg2 = await (await wd.fetch(new Request('https://w/?action=diag', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx)).json();
   check('diag: 404 ⇒ ❌ بيقول السنيپت لسه ما اتلصقش', dg2.checks.find((c) => /product-status/.test(c.label))?.ok === false);
+}
+
+// ══════════════════════════════════════════════════════
+suite('٢٥. الشاملة + مسودة المنتج لو كل مقاساته ٠ (v3.7.1)');
+{
+  const pnode = (vid, sku, wp, { qty = 0, tracked = true, prod = 501, wpProd = 14000, total = 0, tracks = true } = {}) => ({ node: {
+    id: `gid://shopify/ProductVariant/${vid}`, sku, metafield: wp ? { value: String(wp) } : null,
+    product: { id: `gid://shopify/Product/${prod}`, tracksInventory: tracks, totalInventory: total, metafield: wpProd ? { value: String(wpProd) } : null },
+    inventoryItem: { id: `gid://shopify/InventoryItem/${vid}9`, tracked, inventoryLevel: { quantities: [{ name: 'available', quantity: qty }] } },
+  } });
+  const page = (edges, more = false) => () => new Response(JSON.stringify({ data: { productVariants: { pageInfo: { hasNextPage: more, endCursor: more ? 'C2' : null }, edges } } }), { status: 200 });
+  const bulk = async (db) => {
+    const res = await worker.fetch(new Request('https://w/?action=bulk_sync_all', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: db }, ctx);
+    return { body: await res.json(), logs: db.logs };
+  };
+  const KEY = 'product:501';
+
+  // ① منتج كل مقاساته ٠ ⇒ مسودة بنداء واحد + المخزون الأول + كاش + صف product_drafted
+  net = healthyNet(); const db1 = makeDB();
+  net.gql = page([pnode(1, 'P / 40', 6001), pnode(2, 'P / 41', 6002)]);
+  const order = []; const ob = net.wpBatch, os = net.wpStatus;
+  net.wpBatch = (b) => { order.push('stock'); return ob(b); }; net.wpStatus = (b) => { order.push('status'); return os(b); };
+  const r1 = await bulk(db1);
+  check('①المخزون الأول وبعدين مسودة بنداء واحد للمنتج (مش لكل مقاس)', order.join(',') === 'stock,status' && net.wpStatusBody.items.length === 1, order.join(',') + JSON.stringify(net.wpStatusBody));
+  check('①body: product_id=14000 + المقاسين + require_zero_stock', net.wpStatusBody.items[0].product_id === 14000 && JSON.stringify(net.wpStatusBody.items[0].variation_ids) === '[6001,6002]' && net.wpStatusBody.items[0].require_zero_stock === true, JSON.stringify(net.wpStatusBody));
+  check('①رد الشاملة drafts.drafted=1 وصف product_drafted بـ origin=bulk_sync', r1.body.drafts?.drafted === 1 && r1.logs.some((l) => l.type === 'product_drafted' && l.extra.origin === 'bulk_sync'), JSON.stringify(r1.body.drafts));
+  check('①كاش المنتج ٠', db1.cache.get(KEY) === 0);
+
+  // ② نفس المنتج في صفحة تانية/شاملة تانية ⇒ مفيش نداء مسودة (الكاش)
+  net.wpStatusCalls = 0; net.gql = page([pnode(1, 'P / 40', 6001), pnode(2, 'P / 41', 6002)]);
+  const r2 = await bulk(db1);
+  check('②الكاش ٠ ⇒ صفر نداء مسودة وdrafts.cached=1', !net.wpStatusCalls && r2.body.drafts.cached === 1, JSON.stringify(r2.body.drafts));
+
+  // ③ منتج مقاسه على صفحتين: نفس totalInventory في الصفحتين، مقاس واحد بس في الصفحة ⇒ مسودة (السيرفر بيتأكد من الباقي)
+  net = healthyNet(); const db3 = makeDB();
+  net.gql = page([pnode(3, 'Q / 40', 6003, { prod: 502 })], true);
+  const r3 = await bulk(db3);
+  check('③مقاس واحد من المنتج في الصفحة + الإجمالي ٠ ⇒ مرشّح', net.wpStatusCalls === 1 && JSON.stringify(net.wpStatusBody.items[0].variation_ids) === '[6003]', JSON.stringify(net.wpStatusBody));
+
+  // ④ الإجمالي > ٠ / مقاس فيه مخزون / المنتج مش متتبّع / مفيش wordpress_id ⇒ مفيش مسودة
+  for (const [label, n] of [
+    ['إجمالي المنتج > ٠', pnode(4, 'R / 40', 6004, { total: 3 })],
+    ['مقاس في الصفحة كميته > ٠', pnode(5, 'R / 41', 6005, { qty: 2, total: 0 })],
+    ['المنتج tracksInventory=false', pnode(6, 'R / 42', 6006, { tracks: false })],
+    ['مقاس تتبّعه مقفول', pnode(7, 'R / 43', 6007, { tracked: false })],
+    ['من غير custom.wordpress_id', pnode(8, 'R / 44', 6008, { wpProd: null })],
+  ]) {
+    net = healthyNet(); net.gql = page([n]); const d = makeDB();
+    await bulk(d);
+    check(`④${label} ⇒ مفيش مسودة`, !net.wpStatusCalls, String(net.wpStatusCalls));
+  }
+
+  // ⑤ مفيش wordpress variation (مش مربوط) ⇒ مش بيدخل الشاملة أصلًا ⇒ مفيش مسودة
+  net = healthyNet(); net.gql = page([pnode(9, 'S / 40', null)]); await bulk(makeDB());
+  check('⑤مقاس غير مربوط ⇒ مفيش نداء ولا مسودة', !net.wpStatusCalls && !net.wpBatchCalls);
+
+  // ⑥ stock_not_zero ⇒ product_draft_skipped والحجز اترجّع (مفيش كاش)
+  net = healthyNet(); net.wpStatus = (b) => statusOk(b, { status: 'stock_not_zero', message: 'x' }); net.gql = page([pnode(10, 'T / 40', 6010, { prod: 503 })]); const d6 = makeDB();
+  const r6 = await bulk(d6);
+  check('⑥stock_not_zero ⇒ skipped مش خطأ + مفيش كاش', d6.logs.some((l) => l.type === 'product_draft_skipped') && !d6.cache.has('product:503') && r6.body.drafts.skipped === 1 && r6.body.drafts.failed === 0, JSON.stringify(r6.body.drafts));
+
+  // ⑦ 429 على نداء المسودة ⇒ طابور (الصفحة ماتتعادش) والرد مش rateLimited
+  net = healthyNet(); net.wpStatus = () => new Response('', { status: 429 }); net.gql = page([pnode(11, 'U / 40', 6011, { prod: 504 })]); const d7 = makeDB();
+  const r7 = await bulk(d7);
+  check('⑦429 على المسودة ⇒ في الطابور (kind=draft) والصفحة كملت', d7.retry.has('product:504') && JSON.parse(d7.retry.get('product:504').source).kind === 'draft' && r7.body.rateLimited === false && r7.body.drafts.queued === 1, JSON.stringify(r7.body));
+
+  // ⑧ نداء المخزون نفسه 429 ⇒ الصفحة بتتعاد ومفيش نداء مسودة
+  net = healthyNet(); net.wpBatch = () => new Response('', { status: 429 }); net.gql = page([pnode(12, 'V / 40', 6012, { prod: 505 })]); const d8 = makeDB();
+  const r8 = await bulk(d8);
+  check('⑧المخزون 429 ⇒ rateLimited ومفيش نداء مسودة', r8.body.rateLimited === true && !net.wpStatusCalls);
+
+  // ⑨ حدث ويبهوك أحدث للمنتج سبق قراءة الصفحة ⇒ مفيش مسودة من الشاملة
+  net = healthyNet(); net.gql = page([pnode(13, 'W / 40', 6013, { prod: 506 })]); const d9 = makeDB();
+  d9.state.set('product:506', { last_triggered_at: '2999-01-01T00:00:00.000Z' });
+  await bulk(d9);
+  check('⑨حارس الترتيب: ويبهوك أحدث ⇒ مفيش مسودة', !net.wpStatusCalls, String(net.wpStatusCalls));
+
+  // ⑩ kill switch
+  net = healthyNet(); net.gql = page([pnode(14, 'X / 40', 6014, { prod: 507 })]); ENV.DRAFT_ON_ZERO_STOCK = 'off';
+  await bulk(makeDB()); delete ENV.DRAFT_ON_ZERO_STOCK;
+  check('⑩DRAFT_ON_ZERO_STOCK=off ⇒ مفيش مسودة في الشاملة', !net.wpStatusCalls);
+
+  // ⑪ ٢٥ منتج ٠ في صفحة ⇒ نداءين (٢٠ + ٥) مش ٢٥
+  net = healthyNet(); const many = Array.from({ length: 25 }, (_, i) => pnode(100 + i, `M / ${i}`, 7000 + i, { prod: 600 + i, wpProd: 15000 + i }));
+  net.gql = page(many);
+  await bulk(makeDB());
+  check('⑪٢٥ منتج ⇒ نداءين مسودة (٢٠ + ٥)', net.wpStatusCalls === 2, String(net.wpStatusCalls));
 }
 
 // ══════════════════════════════════════════════════════

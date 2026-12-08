@@ -2,14 +2,14 @@
 
 # مزامنة المخزون Shopify → WooCommerce (`Stylebox-Stock-Sync`)
 
-![version](https://img.shields.io/badge/version-v3.7.0-blue)
+![version](https://img.shields.io/badge/version-v3.7.1-blue)
 
 **بتعمل إيه:** مستقبِل ويبهوك `products/update` من Shopify (من v3.7.0 — قبلها `inventory_levels/update`) — بيعمل
 Triple-Check (SKU + GTIN + WordPress Variation Id) وبيحدّث استوك الـ variation
 على `stylebox.online`. والواجهة (تابين): **«📦 مزامنة المخزون»** — شريط الحالة + **مزامنة شاملة يدوية**
 (`bulk_sync_all`، **جديد v3.2.0**) — و**«📜 سجل العمليات»** (+ زرار **🚨 مسح السجلات** — v3.6.0).
 **مين بيستخدمها:** مخزن · إدارة (السجل + المزامنة الشاملة)
-**الإصدار:** Worker `v3.7.0` (`?action=get_config`) · الواجهة `v2.6.0` (شريحة النسخة في الهيدر)
+**الإصدار:** Worker `v3.7.1` (`?action=get_config`) · الواجهة `v2.7.0` (شريحة النسخة في الهيدر)
 
 > 🔴 **العقد اتغيّر 21-11-2026:** الواجهة كانت «قراءة فقط» ومكتوب كده في نافذة «عن الأداة». من v2.2.0
 > فيها **زرار كتابة واحد** (المزامنة الشاملة) بطلب صريح من أحمد — اتوثّق هنا وفي «عن الأداة» **قبل** النشر.
@@ -237,11 +237,13 @@ SELECT type, json_extract(extra,'$.origin') AS origin, COUNT(*) AS n, MAX(timest
 ⚠️ **حدود معروفة (قرار/تنبيه):**
 - **مفيش رجوع تلقائي للنشر** لما المخزون يرجع — الـ Worker مابيعملش republish (يدوي، أو قرار منتج جديد).
 - **أول لمس لمنتج كل مقاساته ٠ بيحوّله مسودة** (حتى لو كان منشور من زمان) — ده المطلوب، بس اعرف إن أول موجة تعديلات بعد النشر ممكن تسوّد منتجات قديمة صفرية.
-- **الشاملة ماتعملش مسودة** (الشاملة بتزامن مخزون بس).
+- **الشاملة بتعمل مسودة كمان (v3.7.1)** — شوف تحت.
 - ما اتفحصش: مقاسات مربوطة جوّه منتج من غير `custom.wordpress_id` على مستوى المنتج (الفلتر هيمنعها) — أحمد تنازل عن الفحص.
 - فجوة بين نشر الـ Worker وتبديل الاشتراك: الأحداث اللي بتوصل بـ `inventory_levels/update` للـ Worker الجديد بترجع `empty_payload_bug` (مابتتزامنش) — شغّل شاملة يدوية بعد التبديل.
 
-**ترتيب النشر:** ١) الصق `wordpress/product-status-snippet.php` على ووردبريس (جوّه نفس `rest_api_init`) ٢) نشر الـ Worker + الواجهة ٣) `get_config` = `3.7.0` و🩺 فحص النظام كله ✅ ٤) Webhook Control Center: أنشئ اشتراك `PRODUCTS_UPDATE` الجديد وجرّبه بـ «استقبال هنا» ٥) احذف اشتراك `INVENTORY_LEVELS_UPDATE` القديم ٦) شاملة يدوية.
+**الشاملة + المسودة (v3.7.1 · 08-12-2026):** استعلام الصفحة بقى بيجيب `product { id tracksInventory totalInventory metafield(custom.wordpress_id) }` مع كل variant — فإجمالي المنتج جاي في نفس الاستعلام (صفر استعلام زيادة، ولا تجميع بين صفحات؛ المنتج اللي مقاساته على صفحتين بيظهر بنفس الإجمالي في الاتنين). المرشّح: `tracksInventory=true` (🔴 غير كده الإجمالي ٠ من غير صفر حقيقي) و`totalInventory ≤ 0` وعليه `wordpress_id` ومفيش مقاس مربوط في الصفحة متتبّع وكميته > ٠ أو تتبّعه مقفول. بعد مزامنة مخزون الصفحة: كاش المنتج `product:<id>=٠` بيتخطّى · حجز بطابع الصفحة · نداءات `product-status` متتالية بدفعات ≤٢٠ (٢٥ منتج = ٢ نداء) · 429/52x ⇒ طابور الإعادة (الصفحة ماتتعادش) · لو نداء المخزون اترفض الصفحة بتتعاد وماتحصلش مسودات · `stock_not_zero` ⇒ `product_draft_skipped` وبيترجّع الحجز. الرد فيه `drafts: { candidates, drafted, skipped, failed, queued, cached }` والواجهة (v2.7.0) بتعرضه. `MIN_WORKER_VERSION = 3.7.1`.
+
+**ترتيب النشر:** ١) الصق route `product-status` (`wordpress/product-status-snippet.php`) في سنيپت WPCode «EcomModa – Variation Stock Sync API» جوّه نفس `rest_api_init` — ✅ اتلصق 08-12-2026 (id 22056، `detect-snippet-errors` نضيف) ٢) نشر الـ Worker + الواجهة ٣) `get_config` = `3.7.0` و🩺 فحص النظام كله ✅ ٤) Webhook Control Center: أنشئ اشتراك `PRODUCTS_UPDATE` الجديد وجرّبه بـ «استقبال هنا» ٥) احذف اشتراك `INVENTORY_LEVELS_UPDATE` القديم ٦) شاملة يدوية.
 
 ```sql
 SELECT type, json_extract(extra,'$.result') AS result, COUNT(*) AS n, MAX(timestamp) AS last_ts FROM logs WHERE tool = 'wp_stock_sync' AND json_extract(extra,'$.origin') = 'webhook' AND json_extract(extra,'$.topic') = 'products/update' GROUP BY type, result ORDER BY n DESC;
@@ -530,7 +532,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 > `ecommoda-constants` v6.0.1: الرقم من بصمة `Stylebox-Price-Sync` (19-11-2026) — ماتقرتش المهارة نفسها في جلسة 21-11، والمفردات (§12) المستخدمة هنا هي نفس اللي في الأسعار.
 > `shopify-webhook-helper` v1.0.0: ماتلمسش مسار الويبهوك في الجولة دي (غير إضافة `result`/`stage` على الصفوف) — الرقم مش متراجع.
 
-آخر مطابقة: 08-12-2026 · `index.js` v3.7.0 · `index.html` v2.6.0
+آخر مطابقة: 08-12-2026 · `index.js` v3.7.1 · `index.html` v2.7.0
 
 🔴 معلّقة:
 - ✅ **سنيپت `variation-stocks` اتلصق وشغّال** (🩺 فحص النظام 30-11-2026: `WooCommerce batch endpoint ✅ — 400 على items فاضية`). ⚠️ **ومن v3.3.0 الويبهوك نفسه بيعتمد عليه** — لو اتشال من الموقع كل حدث بيفشل `unexpected_error` (برسالة بتسمّي الـ endpoint).
@@ -618,6 +620,6 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 - **إعادة تسمية الـ Worker** مؤجَّلة بقرار المشروع (§1 قرار ٦).
 
 
-آخر تحديث: 08-12-2026 — v3.7.0: الويبهوك `products/update` + كاش آخر كمية + مسودة المنتج لو كل مقاساته ٠ + `product-status` على ووردبريس + الواجهة v2.6.0. · 07-12-2026 — v3.6.0: زرار 🚨 مسح السجلات + `delete_logs` + الاسم «مزامنة المخزون». · 07-12-2026 — v3.5.0: Cron ١٥ دقيقة + خنق `not_linked_yet` ٢٤ س + شيل السر القديم + كارت الطابور في الواجهة v2.3.0. · 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
+آخر تحديث: 08-12-2026 — v3.7.1: المسودة في المزامنة الشاملة (إجمالي المنتج من `totalInventory`). · 08-12-2026 — v3.7.0: الويبهوك `products/update` + كاش آخر كمية + مسودة المنتج لو كل مقاساته ٠ + `product-status` على ووردبريس + الواجهة v2.6.0. · 07-12-2026 — v3.6.0: زرار 🚨 مسح السجلات + `delete_logs` + الاسم «مزامنة المخزون». · 07-12-2026 — v3.5.0: Cron ١٥ دقيقة + خنق `not_linked_yet` ٢٤ س + شيل السر القديم + كارت الطابور في الواجهة v2.3.0. · 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
 
 </div>

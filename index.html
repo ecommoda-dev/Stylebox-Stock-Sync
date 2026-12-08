@@ -746,7 +746,16 @@ body.col-resizing { user-select: none; cursor: col-resize; }
       <div class="eco-modal-body">
         <div class="cl-version-block">
           <div class="cl-version-row">
-            <span class="cl-ver-badge" id="clLatestVerBadge">v2.6.0</span>
+            <span class="cl-ver-badge" id="clLatestVerBadge">v2.7.0</span>
+            <span class="cl-ver-date">08-12-2026</span>
+          </div>
+          <ul class="cl-items">
+            <li class="cl-item"><span class="cl-tag new">جديد</span><span>المزامنة الشاملة بقت بتحوّل <b>المنتج لمسودة على ووردبريس</b> لو كل مقاساته ٠ — من غير استعلامات زيادة (إجمالي المنتج جاي مع نفس الصفحة)، ونداء <code>product-status</code> بدفعات ≤٢٠ بعد مزامنة المخزون، والمنتج اللي اتعالج بيتخطّى. ملخص النتيجة بيعرض عدد المسودات. Worker <code>v3.7.1</code>.</span></li>
+          </ul>
+        </div>
+        <div class="cl-version-block">
+          <div class="cl-version-row">
+            <span class="cl-ver-badge">v2.6.0</span>
             <span class="cl-ver-date">08-12-2026</span>
           </div>
           <ul class="cl-items">
@@ -913,7 +922,7 @@ body.col-resizing { user-select: none; cursor: col-resize; }
             <ol>
               <li>الموظف بيضغط «ابدأ المزامنة الشاملة» ويأكّد في النافذة.</li>
               <li>الواجهة بتنده <code>bulk_sync_all</code> صفحة صفحة (٥٠ variant) بـ <code>cursor</code>.</li>
-              <li>الـ Worker بيقرا من شوبيفاي الـ <code>available</code> على <code>LOCATION_ID</code> + الـ metafield — اللي مش مربوط بيتخطّى من غير صف.</li>
+              <li>الـ Worker بيقرا من شوبيفاي الـ <code>available</code> على <code>LOCATION_ID</code> + الـ metafield + إجمالي مخزون المنتج — اللي مش مربوط بيتخطّى من غير صف. والمنتج اللي كل مقاساته ٠ بيتحوّل مسودة على ووردبريس بعد مزامنة الصفحة (<code>product-status</code>).</li>
               <li>نفس حراس الويبهوك: الكمية لازم رقم صالح (مش <code>null</code> ← مش تصفير)، حارس الترتيب، وTriple-Check (SKU + GTIN) على سيرفر ووردبريس.</li>
               <li>المربوطين بيتبعتوا على <code>variation-stocks</code> دفعات ≤٢٠ (نداء واحد لكل دفعة بدل نداءين لكل variant) والسيرفر بيرجّع نتيجة لكل variant.</li>
               <li>لو ووردبريس رفض بـ 429 فاضي (سقف الاستضافة): الدورة بتقف، الحجوزات بترجع، والواجهة بتستنى وتعيد <b>نفس الصفحة</b>.</li>
@@ -1081,7 +1090,7 @@ body.col-resizing { user-select: none; cursor: col-resize; }
 // ══════════════════════════════════════════════════════════════
 // §CONFIG
 // ══════════════════════════════════════════════════════════════
-const TOOL_VERSION = 'v2.6.0';
+const TOOL_VERSION = 'v2.7.0';
 
 // عدد الـ variants في صفحة المزامنة الشاملة وفي نداء ووردبريس الواحد — **للعرض في نافذة
 // التأكيد بس**. السلطة الحقيقية BULK_SYNC_PAGE_SIZE و WP_BATCH_SIZE في الـ Worker؛ لو اتغيّروا
@@ -1102,7 +1111,7 @@ const BULK_PAGE_GAP_MS = 1500;
 // Worker أقدم هيرجّع «action غير معروف» (400) أو يتجاهل rateLimited في صمت (429 يتحسب فشل).
 // ⚠️ صيانة: أي endpoint أو حقل جديد الصفحة تقراه → ارفع الرقم ده في نفس التسليم.
 // ⚠️ مالهاش أي علاقة بـ TOOL_VERSION — دي بتوصف أقل Worker مقبول، مش الصفحة.
-const MIN_WORKER_VERSION = '3.7.0';
+const MIN_WORKER_VERSION = '3.7.1';
 
 // الرابط ثابت مش سر ومش حقل إعدادات — html-builder Standards #28.
 // القيمة من CLAUDE.md بتاع الريبو.
@@ -1917,6 +1926,7 @@ let bulkScanned        = 0;
 let bulkLinked         = 0;
 // عدّادات النتايج المجمّعة من ردود الصفحات (مفردات constants §12)
 let bulkResults        = { success: 0, warning: 0, error: 0, rejected: 0, already: 0 };
+let bulkDrafts         = { drafted: 0, skipped: 0, failed: 0, queued: 0 };   // مسودات المنتجات (v2.7.0)
 let bulkDeferred       = 0;      // اللي لسه متأجّل بعد آخر محاولة (429) — مش من مفردات result
 let bulkWaits          = 0;      // عدد مرات الانتظار بسبب 429 في التشغيلة دي (معلومة للملخّص)
 // نقطة الاستئناف — state في متغيّر الجلسة، **مش** localStorage (يضيع مع refresh عن قصد)
@@ -1946,7 +1956,7 @@ async function startBulkSync() {
   bulkRunning = true; bulkStopRequested = false; bulkCursor = null;
   bulkPages = 0; bulkScanned = 0; bulkLinked = 0;
   bulkResults = { success: 0, warning: 0, error: 0, rejected: 0, already: 0 };
-  bulkDeferred = 0; bulkWaits = 0;
+  bulkDeferred = 0; bulkWaits = 0; bulkDrafts = { drafted: 0, skipped: 0, failed: 0, queued: 0 };
   bulkResume = { available: false, cursor: null };
   setUpdateLock(true);
   document.getElementById('bulkSyncIdle').style.display = 'none';
@@ -2004,6 +2014,9 @@ async function runBulkSyncLoop() {
       // اللي اتعالج قبل الـ429 جوّه الصفحة حقيقي ومتحسوب.
       if (res.results) {
         for (const k of Object.keys(bulkResults)) bulkResults[k] += res.results[k] || 0;
+      }
+      if (res.drafts) {
+        for (const k of Object.keys(bulkDrafts)) bulkDrafts[k] += res.drafts[k] || 0;
       }
 
       if (res.rateLimited) {
@@ -2070,6 +2083,7 @@ function bulkSummary() {
   // ⏳ المؤجّل بسبب 429 **مش فشل** — بيتعدّ لوحده، وبيتحسب مؤجّل فقط لو لسه ما اتكمّلش
   if (bulkDeferred) msg += ` · مؤجّل (سقف الاستضافة) ${n(bulkDeferred)} ⏳`;
   msg += '.';
+  if (bulkDrafts.drafted || bulkDrafts.queued || bulkDrafts.failed) msg += ` مسودات المنتجات (كل مقاساتها ٠): اتحوّل ${n(bulkDrafts.drafted)} 📝` + (bulkDrafts.queued ? ` · في الطابور ${n(bulkDrafts.queued)} ⏳` : '') + (bulkDrafts.failed ? ` · فشل ${n(bulkDrafts.failed)} ✗` : '') + '.';
   if (bulkWaits) msg += ` استنت تلقائيًا ${n(bulkWaits)} مرة بسبب سقف الاستضافة.`;
   if (r.error || r.rejected) msg += ' راجع تاب السجل للتفاصيل سطر بسطر.';
   return msg;
