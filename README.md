@@ -2,7 +2,7 @@
 
 # Stylebox-Stock-Sync
 
-![version](https://img.shields.io/badge/version-v3.7.1-blue)
+![version](https://img.shields.io/badge/version-v3.8.0-blue)
 
 مزامنة المخزون Shopify → WooCommerce (`stylebox.online`) عن طريق ويبهوك
 `products/update` (من v3.7.0) + **مسودة المنتج على ووردبريس لو كل مقاساته ٠** + **مزامنة شاملة يدوية** (`bulk_sync_all`)، وواجهة بتابين: مزامنة المخزون وسجل كل عملية.

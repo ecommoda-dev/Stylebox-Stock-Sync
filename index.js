@@ -5,7 +5,7 @@
 // §CONSTANTS
 // ══════════════════════════════════════════════════════
 const TOOL_NAME = 'wp_stock_sync';
-const TOOL_VERSION = '3.7.1';
+const TOOL_VERSION = '3.8.0';
 const LOG_EXPORT_MAX = 2000;   // سقف التصدير — بيرجع للواجهة كـ `cap` عشان
                                // تعرف إن الملف اتقص بدل ما تقول «تم ✓» على ناقص
 const API_VERSION = '2026-10';   // اتفحص على Shopify MCP 18-11-2026 — inventoryItem.variants سليم
@@ -901,6 +901,67 @@ function interpretDraftResult(item, c) {
   }
 }
 
+// ── §DRAFT::interpretPublishResult (v3.8.0) ── «رجع مخزون ⇒ نشر تاني». نفس شكل interpretDraftResult.
+// cacheSet: نكتب كاش المنتج = الإجمالي (>٠) ⇒ مفيش محاولة نشر تانية على نفس الحالة. stock_zero = مقاسات الموقع لسه ماتزامنتش ⇒ retryable.
+function interpretPublishResult(item, c) {
+  const skipped = (reason, notes) => ({
+    entry: {
+      type: 'product_republish_skipped', sku: c.sku ?? null, valueAfter: c.total, notes,
+      extra: { result: 'rejected', stage: 'write', ...c.base, reason, wcResult: item },
+    },
+    cacheSet: null, retryable: reason === 'stock_zero', failed: false,
+  });
+  switch (item?.status) {
+    case 'published':
+      return {
+        entry: {
+          type: 'product_republished', sku: c.sku ?? null, valueAfter: c.total,
+          notes: `رجع مخزون للمنتج (إجمالي ${c.total}) — اتنشر تاني على WooCommerce (منتج ${c.wpProductId})`,
+          extra: { result: 'success', stage: 'write', ...c.base, wcResult: item },
+        },
+        cacheSet: c.total, retryable: false, failed: false,
+      };
+    case 'unchanged':   // مش مسودة (منشور بالفعل/خاص/معلّق) — مابنلمسوش
+      return { entry: null, cacheSet: c.total, retryable: false, failed: false };
+    case 'not_drafted_by_sync': {
+      const r = skipped('not_drafted_by_sync', `المنتج مسودة على الموقع بس مش من مزامنة المخزون (اتعمل مسودة يدوي أو قبل v3.8.0) — ماتنشرش تلقائي (منتج ${c.wpProductId})`);
+      return { ...r, cacheSet: c.total };   // ماتتعادش على كل حدث
+    }
+    case 'stock_zero':
+      return skipped('stock_zero', 'النشر اتأجّل: مفيش ولا مقاس على ووردبريس فيه مخزون لسه (مزامنة المقاسات ماوصلتش) — المنتج فضل مسودة');
+    case 'variation_mismatch':
+      return skipped('variation_mismatch', `المقاسات اللي شوبيفاي بعتتها مش تابعة لمنتج ووردبريس ${c.wpProductId} — راجع metafield custom.wordpress_id — مفيش حاجة اتغيّرت`);
+    case 'not_found':
+      return skipped('not_found', `منتج ووردبريس ${c.wpProductId} مش موجود أو مش منتج متغيّر (variable) — راجع metafield custom.wordpress_id`);
+    case 'bad_request':
+    case 'save_failed':
+      return {
+        entry: {
+          type: 'wp_update_failed', sku: c.sku ?? null, valueAfter: c.total,
+          notes: `فشل نشر المنتج تاني (${item.status}): ${item.message || ''}`,
+          extra: { result: 'error', stage: 'write', ...c.base, wpStatus: item.status },
+        },
+        cacheSet: null, retryable: false, failed: true,
+      };
+    default:
+      throw new Error(`status غير معروف من product-status: "${item?.status}"`);
+  }
+}
+
+// واجهة موحّدة للمسودة/النشر: { entry, cacheValue (٠ للمسودة · الإجمالي للنشر · null = ماتكتبش), retryable, failed }
+function interpretStatusResult(mode, item, c) {
+  if (mode === 'publish') {
+    const r = interpretPublishResult(item, c);
+    return { entry: r.entry, cacheValue: r.cacheSet, retryable: r.retryable, failed: r.failed };
+  }
+  const r = interpretDraftResult(item, c);
+  return { entry: r.entry, cacheValue: r.cache0 ? 0 : null, retryable: r.retryable, failed: r.failed };
+}
+// عنصر الطلب لـ product-status حسب الوضع
+const statusItem = (mode, productId, variationIds) => mode === 'publish'
+  ? { product_id: productId, variation_ids: variationIds, status: 'publish', require_in_stock: true }
+  : { product_id: productId, variation_ids: variationIds, status: 'draft', require_zero_stock: true };
+
 // صف الطابور لسه فاشل فشل عابر ⇒ attempts+1 من غير صف سجل جديد (ماتغرقش السجل كل ١٥ دقيقة)
 const retryKeepRow = (db, row, lastError) => db.prepare(
   'UPDATE wp_stock_sync_retry SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE inventory_item_id = ? AND triggered_at = ?'
@@ -924,9 +985,10 @@ async function drainRetryQueue(env, now = Date.now()) {
     const isDraft = String(row.inventory_item_id).startsWith(PRODUCT_KEY_PREFIX);
     let src = {};
     try { src = JSON.parse(row.source || '{}') || {}; } catch { /* source مجرد تتبّع */ }
+    const mode = isDraft && src.kind === 'publish' ? 'publish' : 'draft';
     const base = isDraft
       ? {
-          origin: 'retry_queue', ...src, kind: 'draft', productId: src.productId ?? row.variant_id,
+          origin: 'retry_queue', ...src, kind: mode, productId: src.productId ?? row.variant_id,
           wordpressProductId: Number(row.variation_id), productTotal: src.total ?? null,
           attempt: row.attempts + 1, queuedAt: row.first_queued_at, triggeredAt: row.triggered_at,
         }
@@ -945,7 +1007,9 @@ async function drainRetryQueue(env, now = Date.now()) {
         type: 'wp_update_failed',
         valueAfter: row.quantity,
         notes: isDraft
-          ? `خلّصت محاولات الإعادة (${row.attempts}) أو عدّى ٢٤ ساعة في الطابور — المنتج ممكن يفضل منشور على الموقع رغم إن كل مقاساته ٠ (آخر خطأ: ${row.last_error || '—'}).`
+          ? (mode === 'publish'
+            ? `خلّصت محاولات الإعادة (${row.attempts}) أو عدّى ٢٤ ساعة في الطابور — المنتج ممكن يفضل مسودة على الموقع رغم رجوع المخزون (آخر خطأ: ${row.last_error || '—'}).`
+            : `خلّصت محاولات الإعادة (${row.attempts}) أو عدّى ٢٤ ساعة في الطابور — المنتج ممكن يفضل منشور على الموقع رغم إن كل مقاساته ٠ (آخر خطأ: ${row.last_error || '—'}).`)
           : `خلّصت محاولات الإعادة (${row.attempts}) أو عدّى ٢٤ ساعة في الطابور — الاستوك على الموقع ممكن يكون قديم (آخر خطأ: ${row.last_error || '—'}). المزامنة الشاملة بتصلّحه.`,
         extra: { result: 'error', stage: 'write', ...base },
       });
@@ -963,7 +1027,7 @@ async function drainRetryQueue(env, now = Date.now()) {
         await rlog({
           type: 'stale_event_skipped',
           notes: isDraft
-            ? 'مسودة المنتج كانت في طابور الإعادة وبعدين اتعالج حدث أحدث لنفس المنتج — اتشالت من الطابور من غير ما نغيّر حالة المنتج'
+            ? (mode === 'publish' ? 'نشر المنتج' : 'مسودة المنتج') + ' كان في طابور الإعادة وبعدين اتعالج حدث أحدث لنفس المنتج — اتشال من الطابور من غير ما نغيّر حالة المنتج'
             : 'الحدث كان في طابور الإعادة وبعدين اتعالج حدث أحدث لنفس الـ variant — اتشال من الطابور من غير كتابة قيمة قديمة',
           extra: { result: 'rejected', stage: 'lookup', ...base },
         });
@@ -973,7 +1037,7 @@ async function drainRetryQueue(env, now = Date.now()) {
       }
     }
 
-    if (isDraft) { draftList.push({ row, src, base, rlog }); continue; }
+    if (isDraft) { draftList.push({ row, src, base, rlog, mode }); continue; }
 
     // ③ جاهز للإرسال — نفس flushStockBatch بتاع الشاملة (نفس triple-check ونفس تحويل النتيجة لصف)
     const p = {
@@ -1026,7 +1090,7 @@ async function drainRetryQueue(env, now = Date.now()) {
           continue;
         }
         valid.push(d);
-        items.push({ product_id: Number(d.row.variation_id), variation_ids: vids, status: 'draft', require_zero_stock: true });
+        items.push(statusItem(d.mode, Number(d.row.variation_id), vids));
       }
       if (items.length) {
         let body = null, err = null;
@@ -1038,10 +1102,10 @@ async function drainRetryQueue(env, now = Date.now()) {
             stats.kept++;
             continue;
           }
-          const r = interpretDraftResult(body.results[i], { base: d.base, total: d.src.total ?? null, wpProductId: Number(d.row.variation_id), sku: null });
-          if (r.retryable) { await retryKeepRow(env.DB, d.row, 'stock_not_zero — لسه فيه مقاس كميته > ٠ على الموقع'); stats.kept++; continue; }
+          const r = interpretStatusResult(d.mode, body.results[i], { base: d.base, total: d.src.total ?? null, wpProductId: Number(d.row.variation_id), sku: null });
+          if (r.retryable) { await retryKeepRow(env.DB, d.row, d.mode === 'publish' ? 'stock_zero — مقاسات الموقع لسه ماتزامنتش' : 'stock_not_zero — لسه فيه مقاس كميته > ٠ على الموقع'); stats.kept++; continue; }
           if (r.entry) await d.rlog(r.entry);
-          if (r.cache0) await writeSyncedQuantity(env.DB, d.row.inventory_item_id, 0);
+          if (r.cacheValue !== null) await writeSyncedQuantity(env.DB, d.row.inventory_item_id, r.cacheValue);
           await retryDelete(env.DB, d.row.inventory_item_id, d.row.triggered_at);
           stats.sent++;
         }
@@ -1281,6 +1345,7 @@ export default {
           webhookPath: '/webhook',
           webhookTopic: 'products/update',
           draftOnZeroStock: String(env.DRAFT_ON_ZERO_STOCK ?? 'on').toLowerCase() !== 'off',
+          republishOnRestock: String(env.REPUBLISH_ON_RESTOCK ?? 'on').toLowerCase() !== 'off',
           env: {
             LOCATION_ID: env.LOCATION_ID || null,
             SHOP_DOMAIN: env.SHOP_DOMAIN || null,
@@ -1656,11 +1721,21 @@ async function processProductWebhook(env, payload, meta) {
     let draftOutcome = null;
     const draftOn = String(env.DRAFT_ON_ZERO_STOCK ?? 'on').toLowerCase() !== 'off';
     const wantsDraft = draftOn && wpProductId && productTotal === 0 && linked.length > 0 && staleCount === 0;
-    if (productTotal !== null && productTotal > 0 && productCache === 0) {
-      await writeSyncedQuantity(env.DB, PRODUCT_KEY_PREFIX + productId, productTotal);   // رجع فيه مخزون ⇒ نسمح بمسودة جديدة بعدين
+    // v3.8.0: رجع مخزون لمنتج كنا حوّلناه مسودة (كاش product:<id>=٠) ⇒ نشر تاني (مقفول بـ REPUBLISH_ON_RESTOCK=off)
+    const republishOn = String(env.REPUBLISH_ON_RESTOCK ?? 'on').toLowerCase() !== 'off';
+    const wantsPublish = republishOn && wpProductId && productTotal !== null && productTotal > 0 && productCache === 0 && linked.length > 0 && staleCount === 0;
+    if (productTotal !== null && productTotal > 0 && productCache === 0 && !wantsPublish && staleCount === 0) {
+      await writeSyncedQuantity(env.DB, PRODUCT_KEY_PREFIX + productId, productTotal);   // النشر مقفول ⇒ نسمح بمسودة جديدة بعدين
     }
-    if (wantsDraft && productCache !== 0) {
-      draftOutcome = await processProductDraft(env, {
+    if (wantsPublish) {
+      draftOutcome = await processProductStatus(env, {
+        mode: 'publish', total: productTotal,
+        productId, wpProductId, productBase, linked, triggeredAt, source, flushed,
+        pendingCount: pending.length, wlog: row,
+      });
+    } else if (wantsDraft && productCache !== 0) {
+      draftOutcome = await processProductStatus(env, {
+        mode: 'draft', total: 0,
         productId, wpProductId, productBase, linked, triggeredAt, source, flushed,
         pendingCount: pending.length, wlog: row,
       });
@@ -1737,15 +1812,17 @@ async function queueDeferredVariant(env, p, { triggeredAt, source }) {
   }
 }
 
-// ── §DRAFT::processProductDraft ── كل مقاسات المنتج ٠ على شوبيفاي ⇒ مسودة على ووردبريس (الموقع بس — شوبيفاي ماتتلمسش).
+// ── §DRAFT::processProductStatus ── كل مقاسات المنتج ٠ على شوبيفاي ⇒ مسودة على ووردبريس (الموقع بس — شوبيفاي ماتتلمسش).
 // الترتيب: المخزون الأول (نداء variation-stocks) وبعدين المسودة — والسيرفر بيتأكد بنفسه إن كل مقاسات المنتج
 // على الموقع ≤ ٠ قبل ما يعمل مسودة (stock_not_zero لو لأ) فمفيش منتج فيه مخزون بيتشال من الموقع غلط.
 // بيرجّع نص قصير للصف المضغوط (أو null).
-async function processProductDraft(env, c) {
-  const { productId, wpProductId, productBase, linked, triggeredAt, source, flushed, pendingCount, wlog } = c;
+// v3.8.0: نفس الدالة بتخدم الاتجاهين — mode='draft' (كل المقاسات ٠) أو 'publish' (رجع مخزون لمنتج اتحوّل مسودة بالأداة).
+async function processProductStatus(env, c) {
+  const { mode, total, productId, wpProductId, productBase, linked, triggeredAt, source, flushed, pendingCount, wlog } = c;
   const key = PRODUCT_KEY_PREFIX + productId;
   const variationIds = linked.map((v) => v.wpVarId);
-  const base = { origin: 'webhook', ...productBase, kind: 'draft', variationIds };
+  const base = { origin: 'webhook', ...productBase, kind: mode, variationIds };
+  const what = mode === 'publish' ? 'نشر المنتج تاني' : 'مسودة المنتج';
   let claimedAt = null, prevAt = null;
   if (triggeredAt) {
     const cl = await claimIfNewer(env.DB, key, triggeredAt);
@@ -1758,15 +1835,15 @@ async function processProductDraft(env, c) {
     let q = null;
     try {
       q = await enqueueRetry(env.DB, {
-        inventoryItemId: key, variationId: wpProductId, variantId: productId, sku: null, quantity: 0,
+        inventoryItemId: key, variationId: wpProductId, variantId: productId, sku: null, quantity: total,
         triggeredAt: triggeredAt || new Date().toISOString(), claimed: !!claimedAt,
-        lastError: e?.message || why, source: { ...source, kind: 'draft', productId, total: 0, variationIds },
+        lastError: e?.message || why, source: { ...source, kind: mode, productId, total, variationIds },
       });
-    } catch (qe) { await release(); await wlog({ type: 'wp_update_failed', valueAfter: 0, notes: `فشل حفظ مسودة المنتج في الطابور: ${qe.message || qe}`, extra: { result: 'error', stage: 'write', ...base } }); return 'queue_failed'; }
+    } catch (qe) { await release(); await wlog({ type: 'wp_update_failed', valueAfter: total, notes: `فشل حفظ (${what}) في الطابور: ${qe.message || qe}`, extra: { result: 'error', stage: 'write', ...base } }); return 'queue_failed'; }
     if (q?.queued) {
       await wlog({
-        type: unavail ? 'wp_unavailable_queued' : 'rate_limited', valueAfter: 0,
-        notes: `${unavail ? 'الموقع مش متاح لحظيًا' : 'WordPress رفض بسبب سقف الاستضافة (429)'} — مسودة المنتج (كل مقاساته ٠) اتحفظت في طابور الإعادة`,
+        type: unavail ? 'wp_unavailable_queued' : 'rate_limited', valueAfter: total,
+        notes: `${unavail ? 'الموقع مش متاح لحظيًا' : 'WordPress رفض بسبب سقف الاستضافة (429)'} — ${what} اتحفظ في طابور الإعادة`,
         extra: { result: 'warning', stage: 'write', ...base, queued: true, httpStatus: e?.httpStatus ?? null, retryAfterSec: e?.retryAfterSec ?? null },
       });
     }
@@ -1779,23 +1856,23 @@ async function processProductDraft(env, c) {
   if (pendingCount) await sleep(WP_BATCH_GAP_MS);   // نداءين متتاليين مش متوازيين
   let body;
   try {
-    body = await wcSetProductStatus(env, [{ product_id: wpProductId, variation_ids: variationIds, status: 'draft', require_zero_stock: true }]);
+    body = await wcSetProductStatus(env, [statusItem(mode, wpProductId, variationIds)]);
   } catch (e) {
     if (e instanceof RateLimitError) return queueIt('rate_limited', e);
     if (e instanceof WpUnavailableError) return queueIt('unavailable', e);
     await release();
-    await wlog({ type: 'unexpected_error', valueAfter: 0, notes: `فشل نداء مسودة المنتج: ${e.message || e}`, extra: { result: 'error', stage: 'write', ...base, claimReleased: !!claimedAt } });
+    await wlog({ type: 'unexpected_error', valueAfter: total, notes: `فشل نداء ${what}: ${e.message || e}`, extra: { result: 'error', stage: 'write', ...base, claimReleased: !!claimedAt } });
     return 'error';
   }
   const item = body.results[0];
   if (!item || Number(item.product_id) !== Number(wpProductId)) {
     await release();
-    await wlog({ type: 'unexpected_error', valueAfter: 0, notes: 'رد product-status مش مطابق للمدخلات', extra: { result: 'error', stage: 'write', ...base, claimReleased: !!claimedAt } });
+    await wlog({ type: 'unexpected_error', valueAfter: total, notes: 'رد product-status مش مطابق للمدخلات', extra: { result: 'error', stage: 'write', ...base, claimReleased: !!claimedAt } });
     return 'error';
   }
-  const r = interpretDraftResult(item, { base, total: 0, wpProductId, sku: linked[0]?.sku ?? null });
+  const r = interpretStatusResult(mode, item, { base, total, wpProductId, sku: linked[0]?.sku ?? null });
   if (r.entry) await wlog(r.entry);
-  if (r.cache0) await writeSyncedQuantity(env.DB, key, 0);
+  if (r.cacheValue !== null) await writeSyncedQuantity(env.DB, key, r.cacheValue);
   if (r.failed) await release();
   return item.status;
 }
@@ -2087,12 +2164,15 @@ function collectDraftCandidate(drafts, node) {
   if (!c) {
     const wpProductId = toPositiveInt(prod.metafield?.value);
     const total = Number(prod.totalInventory);
-    c = { productId: pid, wpProductId, total, variationIds: [], sku: node.sku || null, blocked: false };
-    if (!wpProductId || prod.tracksInventory !== true || !Number.isFinite(total) || total > 0) c.blocked = true;
+    // v3.8.0: total ≤ ٠ ⇒ مرشّح مسودة · total > ٠ ⇒ مرشّح «نشر تاني» (بيتفلتر بكاش product:<id>=٠ في runBulkDrafts —
+    // يعني بس المنتجات اللي الأداة حوّلتها مسودة قبل كده؛ الباقي بيتخطّى من غير نداء)
+    const mode = Number.isFinite(total) && total > 0 ? 'publish' : 'draft';
+    c = { productId: pid, wpProductId, total, mode, variationIds: [], sku: node.sku || null, blocked: false };
+    if (!wpProductId || prod.tracksInventory !== true || !Number.isFinite(total)) c.blocked = true;
     drafts.set(pid, c);
   }
   const qty = toQuantity((node.inventoryItem?.inventoryLevel?.quantities || []).find((q) => q.name === 'available')?.quantity);
-  if (node.inventoryItem?.tracked === false || qty === null || qty > 0) c.blocked = true;
+  if (c.mode === 'draft' && (node.inventoryItem?.tracked === false || qty === null || qty > 0)) c.blocked = true;
   const vid = toPositiveInt(node.metafield?.value);
   if (vid) c.variationIds.push(vid);
 }
@@ -2101,11 +2181,20 @@ function collectDraftCandidate(drafts, node) {
 // نداءات product-status بدفعات ≤٢٠ متتالية · 429/52x ⇒ طابور الإعادة (نفس صف الويبهوك) بدل إعادة الصفحة.
 async function runBulkDrafts(env, drafts, ctx, stats) {
   const { batchTag, startedAt, employee, afterStockCall } = ctx;
-  let list = [...drafts.values()].filter((c) => !c.blocked && c.variationIds.length);
+  const draftOn = String(env.DRAFT_ON_ZERO_STOCK ?? 'on').toLowerCase() !== 'off';
+  const republishOn = String(env.REPUBLISH_ON_RESTOCK ?? 'on').toLowerCase() !== 'off';
+  let list = [...drafts.values()].filter((c) => !c.blocked && c.variationIds.length && (c.mode === 'publish' ? republishOn : draftOn));
+  stats.candidates = list.filter((c) => c.mode === 'draft').length;   // مرشّحي المسودة (النشر التاني بيتعدّ في republished)
   if (!list.length) return;
   let cache = new Map();
   try { cache = await readSyncedQuantities(env.DB, list.map((c) => PRODUCT_KEY_PREFIX + c.productId)); } catch { /* fail-open */ }
-  list = list.filter((c) => { if (cache.get(PRODUCT_KEY_PREFIX + c.productId) === 0) { stats.cached++; return false; } return true; });
+  list = list.filter((c) => {
+    const cv = cache.get(PRODUCT_KEY_PREFIX + c.productId);
+    if (c.mode === 'publish') return cv === 0;                       // مفيش «مسودة بالأداة» ⇒ مفيش حاجة تتنشر
+    if (cv === 0) { stats.cached++; return false; }
+    return true;
+  });
+  if (!list.length) return;
 
   // حارس الترتيب: ويبهوك أحدث للمنتج اتعالج بعد بداية قراءة الصفحة ⇒ القراءة دي أقدم
   const claimed = [];
@@ -2117,7 +2206,7 @@ async function runBulkDrafts(env, drafts, ctx, stats) {
   }
   const releaseOne = (c) => releaseClaim(env.DB, c.key, startedAt, c.prev).catch(() => {});
   const mkBase = (c) => ({
-    origin: 'bulk_sync', webhookId: batchTag, eventId: batchTag, kind: 'draft', productId: c.productId,
+    origin: 'bulk_sync', webhookId: batchTag, eventId: batchTag, kind: c.mode, productId: c.productId,
     wordpressProductId: c.wpProductId, productTotal: c.total, variationIds: c.variationIds,
   });
   const wlog = (c, entry) => safeWriteLog(env.DB, { tool: TOOL_NAME, sku: c.sku, employee, ...entry });
@@ -2127,22 +2216,22 @@ async function runBulkDrafts(env, drafts, ctx, stats) {
     if (i > 0 || afterStockCall) await sleep(WP_BATCH_GAP_MS);   // نداءات متتالية مش متوازية
     let body;
     try {
-      body = await wcSetProductStatus(env, chunk.map((c) => ({ product_id: c.wpProductId, variation_ids: c.variationIds, status: 'draft', require_zero_stock: true })));
+      body = await wcSetProductStatus(env, chunk.map((c) => statusItem(c.mode, c.wpProductId, c.variationIds)));
     } catch (e) {
       if (e instanceof RateLimitError || e instanceof WpUnavailableError) {
         // الموقع بيرفض/واقع: الباقي (الدفعة دي وما بعدها) في الطابور والـ Cron بيكمّل — الحجز بيفضل
         for (const c of claimed.slice(i)) {
           try {
             const q = await enqueueRetry(env.DB, {
-              inventoryItemId: c.key, variationId: c.wpProductId, variantId: c.productId, sku: null, quantity: 0,
+              inventoryItemId: c.key, variationId: c.wpProductId, variantId: c.productId, sku: null, quantity: c.mode === 'publish' ? c.total : 0,
               triggeredAt: startedAt, claimed: true, lastError: e.message,
-              source: { webhookId: batchTag, eventId: batchTag, origin: 'bulk_sync', kind: 'draft', productId: c.productId, total: c.total, variationIds: c.variationIds },
+              source: { webhookId: batchTag, eventId: batchTag, origin: 'bulk_sync', kind: c.mode, productId: c.productId, total: c.mode === 'publish' ? c.total : 0, variationIds: c.variationIds },
             });
             if (q?.queued) {
               const unavail = e instanceof WpUnavailableError;
               await wlog(c, {
                 type: unavail ? 'wp_unavailable_queued' : 'rate_limited', valueAfter: c.total,
-                notes: `${unavail ? 'الموقع مش متاح لحظيًا' : 'WordPress رفض بسبب سقف الاستضافة (429)'} — مسودة المنتج اتحفظت في طابور الإعادة`,
+                notes: `${unavail ? 'الموقع مش متاح لحظيًا' : 'WordPress رفض بسبب سقف الاستضافة (429)'} — ${c.mode === 'publish' ? 'نشر المنتج تاني' : 'مسودة المنتج'} اتحفظ في طابور الإعادة`,
                 extra: { result: 'warning', stage: 'write', ...mkBase(c), queued: true },
               });
               stats.queued++;
@@ -2153,7 +2242,7 @@ async function runBulkDrafts(env, drafts, ctx, stats) {
       }
       for (const c of chunk) {
         await releaseOne(c);
-        await wlog(c, { type: 'unexpected_error', valueAfter: c.total, notes: `فشل نداء مسودة المنتجات: ${e.message || e}`, extra: { result: 'error', stage: 'write', ...mkBase(c) } });
+        await wlog(c, { type: 'unexpected_error', valueAfter: c.total, notes: `فشل نداء product-status (${c.mode === 'publish' ? 'نشر' : 'مسودة'}): ${e.message || e}`, extra: { result: 'error', stage: 'write', ...mkBase(c) } });
         stats.failed++;
       }
       continue;
@@ -2168,13 +2257,14 @@ async function runBulkDrafts(env, drafts, ctx, stats) {
         continue;
       }
       try {
-        const r = interpretDraftResult(item, { base: mkBase(c), total: c.total, wpProductId: c.wpProductId, sku: c.sku });
+        const r = interpretStatusResult(c.mode, item, { base: mkBase(c), total: c.total, wpProductId: c.wpProductId, sku: c.sku });
         if (r.entry) await wlog(c, r.entry);
-        if (r.cache0) await writeSyncedQuantity(env.DB, c.key, 0);
+        if (r.cacheValue !== null) await writeSyncedQuantity(env.DB, c.key, r.cacheValue);
         if (r.failed) { await releaseOne(c); stats.failed++; }
         else if (item.status === 'drafted') stats.drafted++;
+        else if (item.status === 'published') stats.republished++;
         else stats.skipped++;
-        // stock_not_zero: مقاس لسه مستني على الموقع — بنرجّع الحجز عشان أي ويبهوك/شاملة جاية تحاول تاني
+        // stock_not_zero / stock_zero: مقاس لسه مستني على الموقع — بنرجّع الحجز عشان أي ويبهوك/شاملة جاية تحاول تاني
         if (r.retryable) await releaseOne(c);
       } catch (e) { await releaseOne(c); stats.failed++; }
     }
@@ -2227,8 +2317,8 @@ async function runBulkSyncPage(env, cursor, employee = null) {
 
   // ── §BULK-DRAFT — مسودة المنتجات اللي كل مقاساتها ٠ (v3.7.0) ──
   // لو الصفحة هتتعاد (429/موقع واقع) مفيش مسودات دلوقتي — بتحصل في الإعادة. ممنوع نداء تاني على موقع بيرفض.
-  const draftStats = { candidates: drafts.size, drafted: 0, skipped: 0, failed: 0, queued: 0, cached: 0 };
-  if (drafts.size && !rateLimited && String(env.DRAFT_ON_ZERO_STOCK ?? 'on').toLowerCase() !== 'off') {
+  const draftStats = { candidates: 0, drafted: 0, republished: 0, skipped: 0, failed: 0, queued: 0, cached: 0 };
+  if (drafts.size && !rateLimited) {
     await runBulkDrafts(env, drafts, { batchTag, startedAt, employee, afterStockCall: pending.length > 0 }, draftStats);
   }
 
