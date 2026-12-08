@@ -52,3 +52,8 @@ WP_BASE_URL = "https://stylebox.online"
 #    ✅ SHOPIFY_WEBHOOK_SECRET اتشال من الكود (v3.5.0 · 07-12-2026) بعد ما D1 أثبت إن كل
 #    التسليمات signedWith=CLIENT_SECRET. الباقي على أحمد: يمسحه من Worker → Settings →
 #    Variables and Secrets (مابيأثرش على أي حاجة — الكود مابقاش بيقراه).
+
+# ─── مسودة المنتج لو كل مقاساته ٠ (v3.7.0) ────────────
+# "on" (الافتراضي) = لما إجمالي available لكل مقاسات المنتج على شوبيفاي = ٠ ⇒ المنتج يتحوّل مسودة على ووردبريس بس.
+# "off" = kill switch (مزامنة المخزون بس، مفيش مسودات). بيحتاج wordpress/product-status-snippet.php على الموقع.
+DRAFT_ON_ZERO_STOCK = "on"

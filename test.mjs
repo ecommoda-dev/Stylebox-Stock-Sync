@@ -57,13 +57,15 @@ function makeDB() {
   const state = new Map(); // inventory_item_id -> { last_triggered_at }
   const retry = new Map(); // inventory_item_id -> صف wp_stock_sync_retry (v3.3.0)
   const unlinked = new Map(); // inventory_item_id -> last_unlinked_logged_at (v3.5.0 — خنق not_linked_yet)
-  const hooks = { failRetryInsert: false, failUnlinked: false };
+  const cache = new Map(); // key -> last_synced_quantity (v3.7.0 — §SYNCED-CACHE)
+  const hooks = { failRetryInsert: false, failUnlinked: false, failCacheRead: false };
 
   return {
     logs,
     state,
     retry,
     unlinked,
+    cache,
     hooks,
     prepare(sql) {
       let binds = [];
@@ -89,6 +91,11 @@ function makeDB() {
             return { meta: { changes: 0 } };
           }
           if (/ALTER TABLE wp_stock_sync_state/.test(sql)) return { meta: { changes: 0 } };
+          if (/INSERT INTO wp_stock_sync_state/.test(sql) && /last_synced_quantity/.test(sql)) {
+            const [key, , qty] = binds;   // كاش «آخر كمية زامنّاها»
+            cache.set(String(key), qty);
+            return { meta: { changes: 1 } };
+          }
           if (/INSERT INTO wp_stock_sync_state/.test(sql)) {
             const [id, trig] = binds;
             const cur = state.get(id);
@@ -155,6 +162,10 @@ function makeDB() {
         },
 
         async all() {
+          if (/FROM wp_stock_sync_state WHERE inventory_item_id IN/.test(sql)) {
+            if (hooks.failCacheRead) throw new Error('D1 cache read failed (مقصود)');
+            return { results: binds.filter((k) => cache.has(String(k))).map((k) => ({ inventory_item_id: k, last_synced_quantity: cache.get(String(k)) })) };
+          }
           if (/FROM wp_stock_sync_retry ORDER BY first_queued_at ASC LIMIT/.test(sql)) {
             const rows = [...retry.values()].sort((a, b) => a.first_queued_at.localeCompare(b.first_queued_at)).slice(0, binds[0]);
             return { results: rows.map(r => ({ ...r })) };
@@ -209,6 +220,11 @@ globalThis.fetch = async (url, opts = {}) => {
     net.wpBatchBody = JSON.parse(opts.body);
     return net.wpBatch(net.wpBatchBody);
   }
+  if (u.includes('/product-status')) {   // endpoint المسودة (v3.7.0)
+    net.wpStatusCalls = (net.wpStatusCalls || 0) + 1;
+    net.wpStatusBody = JSON.parse(opts.body);
+    return net.wpStatus(net.wpStatusBody);
+  }
   if (u.includes('/variation-stock/')) {
     if (opts.method === 'POST') { net.wpPost = JSON.parse(opts.body); return net.wpUpdate(); }
     return net.wpGet();
@@ -233,6 +249,11 @@ const batchOk = (body, row = {}) => body.items.length === 0
   ? new Response(JSON.stringify({ code: 'ec_bad_request' }), { status: 400 })
   : new Response(JSON.stringify({ success: true, results: body.items.map((it, index) => ({
       index, variation_id: it.variation_id, status: 'updated', old_quantity: 100, new_quantity: it.quantity, ...row })) }), { status: 200 });
+// السيرفر المزيّف لـ product-status: items فاضية = probe (400)، غير كده كل منتج بيتحوّل مسودة
+const statusOk = (body, row = {}) => body.items.length === 0
+  ? new Response(JSON.stringify({ code: 'ec_bad_request' }), { status: 400 })
+  : new Response(JSON.stringify({ success: true, results: body.items.map((it, index) => ({
+      index, product_id: it.product_id, status: 'drafted', ...row })) }), { status: 200 });
 const legacyForbidden = () => { throw new Error('الـ endpoints القديمة (variation-stock/{id}) ممنوع الويبهوك ينادي عليها بعد v3.3.0'); };
 
 const healthyNet = () => ({
@@ -240,7 +261,25 @@ const healthyNet = () => ({
   wpGet: legacyForbidden,
   wpUpdate: legacyForbidden,
   wpBatch: (body) => batchOk(body),
+  wpStatus: (body) => statusOk(body),
 });
+
+// ── payload منتج (products/update) ──
+// productPayload({ variants:[{id,item,sku,qty,wp}], wpProduct }) — الكمية = inventory_quantity (مجموع المواقع)، والـ metafields
+// أرقام (مش نصوص) زي الـ payload الحقيقي. wp:null ⇒ مقاس مش مربوط (من غير metafield).
+const PRODUCT_ID = 9001;
+function productPayload({ id = PRODUCT_ID, wpProduct = 14000, variants } = {}) {
+  return {
+    id, admin_graphql_api_id: `gid://shopify/Product/${id}`, title: 'Test',
+    variants: variants.map((v) => ({
+      id: v.id, sku: v.sku, inventory_item_id: v.item, inventory_quantity: v.qty,
+      metafields: v.wp ? [{ namespace: 'custom', key: 'wordpress_variation_id', value: v.wp }] : [],
+    })),
+    metafields: wpProduct ? [{ namespace: 'custom', key: 'wordpress_id', value: wpProduct }] : [],
+  };
+}
+// الشكل القديم {inventory_item_id, available} بيتحوّل لمنتج بمقاس واحد مربوط (نفس بيانات الاختبارات الأصلية)
+const legacyToProduct = (b) => productPayload({ variants: [{ id: 49745809539394, sku: 'GT1 / White / 43', item: b.inventory_item_id, qty: b.available, wp: 1127 }] });
 
 let pending = [];
 const ctx = { waitUntil: (p) => pending.push(p) };
@@ -249,10 +288,11 @@ const ctx = { waitUntil: (p) => pending.push(p) };
 // عشان الاختبار يقدر يشوف الصفوف اللي `ctx.waitUntil` كتبها.
 async function post(body, { secret = 'app-secret', headers = {}, badSig = false, db = null } = {}) {
   pending = [];
+  if (body && body.inventory_item_id !== undefined) body = legacyToProduct(body);
   const raw = JSON.stringify(body);
   const h = {
     'X-Shopify-Hmac-Sha256': badSig ? 'not-a-real-signature' : await sign(secret, raw),
-    'X-Shopify-Topic': 'inventory_levels/update',
+    'X-Shopify-Topic': 'products/update',
     'X-Shopify-Webhook-Id': 'wh-1',
     'X-Shopify-Event-Id': 'ev-1',
     'X-Shopify-Triggered-At': '2026-09-10T08:37:07.588456Z',
@@ -357,12 +397,24 @@ suite('٧. variation ناقصة فعلًا لسه بتتقرا زي الأول')
         JSON.stringify(r.logs[0]));
 }
 
-suite('٨. موقع مختلف — حارس LOCATION_ID');
+suite('٨. products/update: مفيش location_id — الموقع الوحيد بيتأكد من diag (قرار 07-12-2026)');
 {
   net = healthyNet();
-  const r = await post({ ...PAYLOAD, location_id: 111 });
-  check('بيسجّل location_skipped', r.logs[0]?.type === 'location_skipped', JSON.stringify(r.logs));
-  check('ما نادىش ووردبريس', !net.wpBatchCalls, String(net.wpBatchCalls));
+  const r = await post(PAYLOAD);
+  check('مفيش location_skipped في مسار الويبهوك (الكمية = إجمالي المواقع)', !r.logs.some((l) => l.type === 'location_skipped'), JSON.stringify(r.logs.map((l) => l.type)));
+  check('بيزامن عادي', net.wpBatchCalls === 1 && r.logs[0]?.type === 'synced', JSON.stringify(r.logs.map((l) => l.type)));
+  // diag بيحذّر لو الـ Locations > ١ (الاستوك هيبقى مجموعهم)
+  const w = (await import('./index.js')).default;
+  const diagWith = async (nodes) => {
+    net = healthyNet();
+    net.gql = (...a) => new Response(JSON.stringify({ data: { currentAppInstallation: { accessScopes: [{ handle: 'read_inventory' }] }, locations: { nodes } } }), { status: 200 });
+    const res = await w.fetch(new Request('https://w/?action=diag', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx);
+    return (await res.json()).checks.find((c) => c.label === 'Shopify Locations');
+  };
+  const one = await diagWith([{ id: '1', name: 'Shop location', isActive: true }]);
+  check('diag: موقع واحد ⇒ ✅', one?.ok === true, JSON.stringify(one));
+  const two = await diagWith([{ id: '1', name: 'Shop location', isActive: true }, { id: '2', name: 'Warehouse', isActive: true }]);
+  check('diag: موقعين نشطين ⇒ ❌ بيحذّر إن الإجمالي مجموعهم', two?.ok === false && /مجموع|إجمالي/.test(two?.detail || ''), JSON.stringify(two));
 }
 
 suite('٩. حارس الترتيب — الحدث الأقدم بيتتخطى');
@@ -473,20 +525,25 @@ suite('١٥. حساب توقيت القاهرة (ecommoda-constants §13)');
 
 suite('١٦. مواءمة 18-11-2026 — API 2026-10 · THROTTLED · ترتيب السجل · diag · حارس السر');
 {
-  // ① الإصدار
+  // ① الإصدار — الويبهوك مابقاش بينادي GraphQL (v3.7.0)، فالفحص على diag (بيستخدم نفس shopifyGQL)
+  const w0 = (await import('./index.js')).default;
+  const diagCall = () => w0.fetch(new Request('https://w/?action=diag', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx);
   net = healthyNet();
-  await post(PAYLOAD, { headers: { 'X-Shopify-Triggered-At': '2026-09-10T12:00:00.000001Z' } });
+  net.gql = () => new Response(JSON.stringify({ data: { currentAppInstallation: { accessScopes: [] }, locations: { nodes: [] } } }), { status: 200 });
+  await diagCall();
   check('الـ GraphQL بيروح على 2026-10', /\/api\/2026-10\/graphql\.json/.test(net.lastGqlUrl || ''), net.lastGqlUrl);
+  net = healthyNet(); net.gql = () => { throw new Error('الويبهوك ممنوع ينادي شوبيفاي (v3.7.0 — الـ payload فيه كل حاجة)'); };
+  const wh = await post(PAYLOAD, { headers: { 'X-Shopify-Triggered-At': '2026-09-10T12:00:00.000001Z' } });
+  check('الويبهوك مابينادّيش شوبيفاي خالص (صفر lookup)', wh.logs.some((l) => l.type === 'synced') && !wh.logs.some((l) => l.type === 'unexpected_error'), JSON.stringify(wh.logs.map((l) => l.type)));
 
   // ② THROTTLED مرة واحدة → إعادة محاولة وبعدين نجاح (الميزانية مشتركة بين الـ Workers)
   let n = 0;
   net = healthyNet();
   net.gql = () => (++n === 1)
     ? new Response(JSON.stringify({ errors: [{ message: 'Throttled', extensions: { code: 'THROTTLED' } }] }), { status: 200 })
-    : variantFound();
-  const db = makeDB();
-  await post(PAYLOAD, { db, headers: { 'X-Shopify-Triggered-At': '2026-09-10T12:01:00.000001Z' } });
-  check('THROTTLED بيتعاد مرة بدل ما يفشل المزامنة', n === 2 && db.logs.some(l => l.type === 'synced'), `نداءات=${n} · ${db.logs.map(l => l.type)}`);
+    : new Response(JSON.stringify({ data: { currentAppInstallation: { accessScopes: [{ handle: 'read_inventory' }] }, locations: { nodes: [] } } }), { status: 200 });
+  const dthr = await (await diagCall()).json();
+  check('THROTTLED بيتعاد مرة بدل ما يفشل', n >= 2 && dthr.checks.find((c) => c.label === 'Shopify OAuth')?.ok === true, `نداءات=${n}`);
 
   // ③ حارس السر الغايب: 500 مش مرور (Bearer undefined)
   const w = (await import('./index.js')).default;
@@ -638,7 +695,7 @@ suite('١٧. المزامنة الشاملة (bulk_sync_all) — v3.2.0');
   check('diag: فيه فحص endpoint الدفعات وعدّى على 400', dj.checks.some(c => c.label === 'WooCommerce batch endpoint' && c.ok), JSON.stringify(dj.checks.filter(c => /batch/.test(c.label))));
   const cres = await worker.fetch(new Request('https://w/?action=get_config', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx);
   const cj = await cres.json();
-  check('get_config: version=3.6.0 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.6.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
+  check('get_config: version=3.7.0 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.7.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
 }
 
 suite('١٨. مسار الويبهوك v3.3.0 — نداء واحد + طابور إعادة لـ 429 + Cron');
@@ -843,32 +900,27 @@ suite('١٩. حادث 525 (01-12-2026) — أعطال الموقع العابر�
   check('الشاملة + 525: صف wp_unavailable_queued لكل variant والحجوزات اترجّعت', dbH.logs.length === 25 && dbH.logs.every(l => l.type === 'wp_unavailable_queued') && [...dbH.state.values()].every(s => s.last_triggered_at === ''), JSON.stringify([...new Set(dbH.logs.map(l => l.type))]));
 }
 
-suite('٢٠. خنق not_linked_yet — صف واحد لكل variant كل ٢٤ ساعة (v3.5.0)');
+suite('٢٠. خنق not_linked_yet — صف واحد لكل variant كل ٢٤ ساعة (v3.5.0 · على payload المنتج v3.7.0)');
 {
-  const unlinkedGql = () => new Response(JSON.stringify({ data: { inventoryItem: { variants: { edges: [{ node: {
-    id: 'gid://shopify/ProductVariant/777', sku: 'NL / 1', metafield: null } }] } } } }), { status: 200 });
+  const unl = (item = INVENTORY_ITEM_ID) => productPayload({ variants: [{ id: 777, sku: 'NL / 1', item, qty: 5, wp: null }] });
   const tA = (t) => ({ 'X-Shopify-Triggered-At': t });
-  net = healthyNet(); net.gql = unlinkedGql;
+  net = healthyNet();
   const db = makeDB();
-  await post(PAYLOAD, { db, headers: tA('2026-12-07T10:00:00.000001Z') });
+  await post(unl(), { db, headers: tA('2026-12-07T10:00:00.000001Z') });
   check('أول حدث: صف not_linked_yet', db.logs.filter(l => l.type === 'not_linked_yet').length === 1, JSON.stringify(db.logs.map(l => l.type)));
-  await post(PAYLOAD, { db, headers: tA('2026-12-07T10:05:00.000001Z') });
-  await post(PAYLOAD, { db, headers: tA('2026-12-07T10:06:00.000001Z') });
-  check('أحداث تانية لنفس الـ variant خلال ٢٤ ساعة: مفيش صفوف زيادة', db.logs.filter(l => l.type === 'not_linked_yet').length === 1, String(db.logs.length));
+  await post(unl(), { db, headers: tA('2026-12-07T10:05:00.000001Z') });
+  await post(unl(), { db, headers: tA('2026-12-07T10:06:00.000001Z') });
+  check('أحداث تانية لنفس الـ variant خلال ٢٤ ساعة: مفيش صفوف not_linked_yet زيادة', db.logs.filter(l => l.type === 'not_linked_yet').length === 1, String(db.logs.length));
   check('ومفيش نداء لووردبريس', !net.wpBatchCalls);
-  // نفس الـ variant بعد ٢٤ ساعة من آخر صف ⇒ يتسجّل تاني (نرجّع التاريخ المخزّن ٢٥ ساعة لورا)
   const id = String(INVENTORY_ITEM_ID);
   db.unlinked.set(id, new Date(Date.now() - 25 * 3600 * 1000).toISOString());
-  await post(PAYLOAD, { db, headers: tA('2026-12-07T10:07:00.000001Z') });
+  await post(unl(), { db, headers: tA('2026-12-07T10:07:00.000001Z') });
   check('بعد ٢٤ ساعة من آخر صف: بيتسجّل تاني', db.logs.filter(l => l.type === 'not_linked_yet').length === 2, String(db.logs.length));
-  // variant تاني مستقل
-  await post({ ...PAYLOAD, inventory_item_id: 5555 }, { db, headers: tA('2026-12-07T10:08:00.000001Z') });
+  await post(unl(5555), { db, headers: tA('2026-12-07T10:08:00.000001Z') });
   check('variant تاني: صفه الأول بيتسجّل (الخنق per-variant)', db.logs.filter(l => l.type === 'not_linked_yet').length === 3, String(db.logs.length));
-  // fail-open: لو D1 فشل في الخنق، الصف بيتسجّل (مانفقدش معلومة)
   const dbF = makeDB(); dbF.hooks.failUnlinked = true;
-  await post(PAYLOAD, { db: dbF, headers: tA('2026-12-07T11:00:00.000001Z') });
+  await post(unl(), { db: dbF, headers: tA('2026-12-07T11:00:00.000001Z') });
   check('الخنق فشل ⇒ fail-open: الصف اتسجّل', dbF.logs.some(l => l.type === 'not_linked_yet'), JSON.stringify(dbF.logs.map(l => l.type)));
-  // مربوط ⇒ مالوش علاقة بالخنق
   net = healthyNet();
   const dbL = makeDB();
   await post(PAYLOAD, { db: dbL, headers: tA('2026-12-07T12:00:00.000001Z') });
@@ -920,6 +972,216 @@ suite('٢٢. delete_logs — مسح المحدد من السجل (v3.6.0)');
   check('mode غير ids ⇒ 400 (مفيش مسح بالفلتر)', (await del(db, { employee: 'ahmed', mode: 'filter', ids: [101] })).status === 400 && db.logs.some(l => l.id === 101));
   check('ids فاضية ⇒ 400', (await del(db, { employee: 'ahmed', mode: 'ids', ids: [] })).status === 400);
   check('أكتر من ٥٠٠ id ⇒ 400', (await del(db, { employee: 'ahmed', mode: 'ids', ids: Array.from({ length: 501 }, (_, i) => i + 1) })).status === 400);
+}
+
+// ══════════════════════════════════════════════════════
+suite('٢٣. products/update (v3.7.0) — منتج بمقاسات · كاش · ترتيب · إجمالي المنتج');
+{
+  const T = (n) => ({ 'X-Shopify-Triggered-At': `2026-12-08T10:${String(n).padStart(2, '0')}:00.000001Z` });
+  const V = (id, item, sku, qty, wp) => ({ id, item, sku, qty, wp });
+  const prod = (vs, o = {}) => productPayload({ variants: vs, ...o });
+  net = healthyNet(); net.gql = () => { throw new Error('ممنوع GraphQL في الويبهوك'); };
+
+  // ① منتج بـ٣ مقاسات (٢ مربوط + ١ مش مربوط) ⇒ نداء دفعات واحد بالمربوطين بس + productTotal يشمل الكل
+  const db1 = makeDB();
+  const p1 = prod([V(11, 1101, 'A / 40', 5, 2001), V(12, 1102, 'A / 41', 3, 2002), V(13, 1103, 'A / 42', 4, null)]);
+  const r1 = await post(p1, { db: db1, headers: T(1) });
+  check('①نداء دفعات واحد بمقاسين مربوطين', net.wpBatchCalls === 1 && net.wpBatchBody.items.length === 2, JSON.stringify(net.wpBatchBody));
+  check('①كل item فيه triple-check (sku + gtin = variant id)', net.wpBatchBody.items.every((i) => i.expected_sku && i.expected_gtin) && net.wpBatchBody.items[0].expected_gtin === '11', JSON.stringify(net.wpBatchBody));
+  const syncedRows = db1.logs.filter((l) => l.type === 'synced');
+  check('①صف synced لكل مقاس اتغيّر', syncedRows.length === 2, JSON.stringify(db1.logs.map((l) => l.type)));
+  check('①extra.productTotal = ١٢ (يشمل المقاس غير المربوط) في كل صف', db1.logs.every((l) => l.extra?.productTotal === 12) && syncedRows[0].extra.wordpressProductId === 14000 && syncedRows[0].extra.productId === String(PRODUCT_ID), JSON.stringify(db1.logs.map((l) => l.extra?.productTotal)));
+  check('①مفيش مسودة (الإجمالي > ٠)', !net.wpStatusCalls, String(net.wpStatusCalls));
+  check('①الكاش اتكتب لكل مقاس نجح', db1.cache.get('1101') === 5 && db1.cache.get('1102') === 3, JSON.stringify([...db1.cache]));
+
+  // ② نفس الكميات تاني (تعديل عنوان مثلًا) ⇒ صفر نداء + صف مضغوط واحد (نبض)
+  net.wpBatchCalls = 0; const before2 = db1.logs.length;
+  await post(p1, { db: db1, headers: T(2) });
+  const new2 = db1.logs.slice(before2);
+  check('②تعديل من غير تغيير مخزون: صفر نداء ووردبريس', !net.wpBatchCalls, String(net.wpBatchCalls));
+  check('②صف واحد مضغوط no_stock_change_skipped (result=already) بدل صف لكل مقاس', new2.length === 1 && new2[0].type === 'no_stock_change_skipped' && new2[0].extra.result === 'already' && new2[0].extra.productTotal === 12 && new2[0].extra.cacheHits === 2, JSON.stringify(new2));
+
+  // ③ مقاس واحد اتغيّر ⇒ هو بس اللي بيتبعت
+  net.wpBatchCalls = 0;
+  await post(prod([V(11, 1101, 'A / 40', 5, 2001), V(12, 1102, 'A / 41', 2, 2002), V(13, 1103, 'A / 42', 4, null)]), { db: db1, headers: T(3) });
+  check('③المقاس المتغيّر بس اتبعت (كمية ٢)', net.wpBatchCalls === 1 && net.wpBatchBody.items.length === 1 && net.wpBatchBody.items[0].variation_id === 2002 && net.wpBatchBody.items[0].quantity === 2, JSON.stringify(net.wpBatchBody));
+
+  // ④ حارس الترتيب بيتحجز حتى لو الكاش قال «ماتغيّرش» ⇒ حدث أقدم بكمية مختلفة بيتتخطّى
+  net.wpBatchCalls = 0; const before4 = db1.logs.length;
+  await post(prod([V(11, 1101, 'A / 40', 99, 2001)]), { db: db1, headers: T(0) });   // أقدم من T(1..3)
+  check('④حدث أقدم بكمية مختلفة: مفيش كتابة', !net.wpBatchCalls, String(net.wpBatchCalls));
+  check('④اتسجّل stale_event_skipped', db1.logs.slice(before4).some((l) => l.type === 'stale_event_skipped'), JSON.stringify(db1.logs.slice(before4).map((l) => l.type)));
+  // وحدث على كاش مطابق بيحجز برضه: حدث بكمية مطابقة بيرفع الطابع فحدث أقدم منه بكمية تانية يتتخطّى
+  await post(prod([V(11, 1101, 'A / 40', 5, 2001)]), { db: db1, headers: T(10) });   // كاش مطابق ⇒ مفيش نداء، بس حجز
+  net.wpBatchCalls = 0;
+  await post(prod([V(11, 1101, 'A / 40', 77, 2001)]), { db: db1, headers: T(9) });
+  check('④الحجز على cache-hit: حدث أقدم منه بعد كده اتتخطّى', !net.wpBatchCalls && db1.state.get('1101')?.last_triggered_at === T(10)['X-Shopify-Triggered-At'], String(net.wpBatchCalls));
+
+  // ⑤ كمية مش رقم على مقاس ⇒ empty_payload_bug ومفيش كتابة ليه + مفيش مسودة أبدًا
+  net = healthyNet(); const db5 = makeDB();
+  const r5 = await post(prod([V(21, 2101, 'B / 40', null, 3001), V(22, 2102, 'B / 41', 0, 3002)]), { db: db5, headers: T(1) });
+  check('⑤الكمية null ⇒ empty_payload_bug والمقاس التاني اتبعت', db5.logs.some((l) => l.type === 'empty_payload_bug') && net.wpBatchBody?.items?.length === 1 && net.wpBatchBody.items[0].variation_id === 3002, JSON.stringify(db5.logs.map((l) => l.type)));
+  check('⑤إجمالي مجهول ⇒ productTotal=null ومفيش مسودة', db5.logs.every((l) => l.extra?.productTotal === null) && !net.wpStatusCalls, JSON.stringify(db5.logs.map((l) => l.extra?.productTotal)));
+
+  // ⑥ payload فاضي / من غير variants
+  net = healthyNet(); const db6 = makeDB();
+  await post({ id: PRODUCT_ID }, { db: db6, headers: T(1) });
+  check('⑥payload من غير variants ⇒ empty_payload_bug', db6.logs[0]?.type === 'empty_payload_bug' && !net.wpBatchCalls, JSON.stringify(db6.logs));
+
+  // ⑦ الكاش fail-open: القراءة فشلت ⇒ بنزامن
+  net = healthyNet(); const db7 = makeDB(); db7.cache.set('1101', 5); db7.hooks.failCacheRead = true;
+  await post(prod([V(11, 1101, 'A / 40', 5, 2001)]), { db: db7, headers: T(1) });
+  check('⑦قراءة الكاش فشلت ⇒ fail-open بيزامن', net.wpBatchCalls === 1, String(net.wpBatchCalls));
+
+  // ⑧ unchanged من السيرفر ⇒ مفيش صف لكل مقاس (مضغوط) والكاش اتحدّث
+  net = healthyNet(); net.wpBatch = (b) => batchOk(b, { status: 'unchanged' }); const db8 = makeDB();
+  await post(prod([V(11, 1101, 'A / 40', 5, 2001)]), { db: db8, headers: T(1) });
+  check('⑧unchanged من السيرفر ⇒ صف مضغوط واحد result=already + كاش اتحدّث', db8.logs.length === 1 && db8.logs[0].type === 'no_stock_change_skipped' && db8.cache.get('1101') === 5, JSON.stringify(db8.logs.map((l) => l.type)));
+
+  // ⑨ الشاملة بتحدّث الكاش (وإلا ويبهوك بعدها بنفس القيمة القديمة كان هيتخطّى غلط)
+  // (الاختبار الكامل للشاملة في قسم ١٧ — هنا بس إن الكاش بيتكتب من applyStockBatchResult)
+  check('⑨الكاش بيتكتب من نفس applyStockBatchResult (مشترك بين الويبهوك والشاملة والطابور)', /cacheDb: env\.DB/.test(readFileSync(new URL('./index.js', import.meta.url), 'utf8')) && (readFileSync(new URL('./index.js', import.meta.url), 'utf8').match(/cacheDb: env\.DB/g) || []).length >= 3);
+}
+
+// ══════════════════════════════════════════════════════
+suite('٢٤. «كل المقاسات ٠ ⇒ مسودة على ووردبريس» (v3.7.0)');
+{
+  const T = (n) => ({ 'X-Shopify-Triggered-At': `2026-12-08T11:${String(n).padStart(2, '0')}:00.000001Z` });
+  const V = (id, item, sku, qty, wp) => ({ id, item, sku, qty, wp });
+  const prod = (vs, o = {}) => productPayload({ variants: vs, ...o });
+  const ZERO = [V(31, 3101, 'Z / 40', 0, 4001), V(32, 3102, 'Z / 41', 0, 4002)];
+  const KEY = 'product:' + PRODUCT_ID;
+
+  // ① كلهم ٠ ⇒ المخزون الأول وبعدين المسودة، والـ body صح
+  net = healthyNet(); const db1 = makeDB();
+  const order = []; const origBatch = net.wpBatch, origStatus = net.wpStatus;
+  net.wpBatch = (b) => { order.push('stock'); return origBatch(b); }; net.wpStatus = (b) => { order.push('status'); return origStatus(b); };
+  await post(prod(ZERO), { db: db1, headers: T(1) });
+  check('①المخزون الأول وبعدين المسودة', order.join(',') === 'stock,status', order.join(','));
+  check('①body المسودة: product_id + variation_ids + draft + require_zero_stock', net.wpStatusBody.items[0].product_id === 14000 && JSON.stringify(net.wpStatusBody.items[0].variation_ids) === '[4001,4002]' && net.wpStatusBody.items[0].status === 'draft' && net.wpStatusBody.items[0].require_zero_stock === true, JSON.stringify(net.wpStatusBody));
+  const dr = db1.logs.find((l) => l.type === 'product_drafted');
+  check('①صف product_drafted (success) بـ productTotal=0', dr?.extra?.result === 'success' && dr.extra.productTotal === 0 && dr.extra.wordpressProductId === 14000, JSON.stringify(dr));
+  check('①كاش المنتج = ٠', db1.cache.get(KEY) === 0, JSON.stringify([...db1.cache]));
+
+  // ② نفس الحالة تاني ⇒ مفيش نداء مسودة تاني
+  net.wpStatusCalls = 0;
+  await post(prod(ZERO), { db: db1, headers: T(2) });
+  check('②حدث تاني لمنتج ٠ ومسوّد: صفر نداء مسودة', !net.wpStatusCalls, String(net.wpStatusCalls));
+
+  // ③ رجع فيه مخزون ⇒ الكاش بيتحدّث، ولو نزل ٠ تاني ⇒ مسودة جديدة
+  await post(prod([V(31, 3101, 'Z / 40', 4, 4001), V(32, 3102, 'Z / 41', 0, 4002)]), { db: db1, headers: T(3) });
+  check('③restock: كاش المنتج اتحدّث لـ ٤ ومفيش مسودة', db1.cache.get(KEY) === 4 && !net.wpStatusCalls, JSON.stringify([...db1.cache]));
+  await post(prod(ZERO), { db: db1, headers: T(4) });
+  check('③نزل ٠ تاني ⇒ مسودة جديدة', net.wpStatusCalls === 1, String(net.wpStatusCalls));
+
+  // ④ مقاس واحد > ٠ ⇒ مفيش مسودة
+  net = healthyNet(); const db4 = makeDB();
+  await post(prod([V(31, 3101, 'Z / 40', 0, 4001), V(32, 3102, 'Z / 41', 1, 4002)]), { db: db4, headers: T(1) });
+  check('④فيه مقاس > ٠ ⇒ مفيش نداء مسودة', !net.wpStatusCalls);
+
+  // ⑤ مقاس غير مربوط عليه مخزون بيتحسب في الإجمالي ⇒ مفيش مسودة
+  net = healthyNet(); const db5 = makeDB();
+  await post(prod([V(31, 3101, 'Z / 40', 0, 4001), V(33, 3103, 'Z / 42', 2, null)]), { db: db5, headers: T(1) });
+  check('⑤مقاس غير مربوط كميته ٢ ⇒ الإجمالي ٢ ⇒ مفيش مسودة', !net.wpStatusCalls && db5.logs.every((l) => l.extra?.productTotal === 2), JSON.stringify(db5.logs.map((l) => l.extra?.productTotal)));
+
+  // ⑥ سالب (أوفرسيلينج) = مفيش مخزون متاح ⇒ مسودة، والكمية السالبة بتتبعت زي ما هي للمخزون
+  net = healthyNet(); const db6 = makeDB();
+  await post(prod([V(31, 3101, 'Z / 40', -2, 4001), V(32, 3102, 'Z / 41', 0, 4002)]), { db: db6, headers: T(1) });
+  check('⑥سالب + ٠ ⇒ مسودة (الإجمالي ٠)', net.wpStatusCalls === 1 && net.wpBatchBody.items.find((i) => i.variation_id === 4001).quantity === -2, JSON.stringify(net.wpBatchBody));
+
+  // ⑦ مفيش metafield wordpress_id على المنتج ⇒ مفيش مسودة (والمخزون شغّال)
+  net = healthyNet(); const db7 = makeDB();
+  await post(prod(ZERO, { wpProduct: null }), { db: db7, headers: T(1) });
+  check('⑦من غير wordpress_id ⇒ مفيش مسودة والمخزون اتزامن', !net.wpStatusCalls && net.wpBatchCalls === 1);
+
+  // ⑧ kill switch
+  net = healthyNet(); const db8 = makeDB();
+  ENV.DRAFT_ON_ZERO_STOCK = 'off';
+  await post(prod(ZERO), { db: db8, headers: T(1) });
+  delete ENV.DRAFT_ON_ZERO_STOCK;
+  check('⑧DRAFT_ON_ZERO_STOCK=off ⇒ مفيش مسودة والمخزون اتزامن', !net.wpStatusCalls && net.wpBatchCalls === 1);
+
+  // ⑨ السيرفر رفض: مقاس على الموقع لسه فيه مخزون
+  net = healthyNet(); net.wpStatus = (b) => statusOk(b, { status: 'stock_not_zero', message: 'مقاسات لسه فيها مخزون على الموقع: 4003' }); const db9 = makeDB();
+  await post(prod(ZERO), { db: db9, headers: T(1) });
+  const sk = db9.logs.find((l) => l.type === 'product_draft_skipped');
+  check('⑨stock_not_zero ⇒ product_draft_skipped (rejected) مش خطأ', sk?.extra?.result === 'rejected' && sk.extra.reason === 'stock_not_zero' && !db9.logs.some((l) => l.type === 'unexpected_error'), JSON.stringify(db9.logs.map((l) => l.type)));
+  check('⑨الكاش ماتكتبش (هنحاول تاني مع أي تحديث لاحق)', !db9.cache.has(KEY), JSON.stringify([...db9.cache]));
+
+  // ⑩ unchanged (المنتج مش منشور أصلًا) ⇒ مفيش صف مسودة + كاش ٠
+  net = healthyNet(); net.wpStatus = (b) => statusOk(b, { status: 'unchanged' }); const db10 = makeDB();
+  await post(prod(ZERO), { db: db10, headers: T(1) });
+  check('⑩منتج مش منشور ⇒ مفيش product_drafted والكاش ٠', !db10.logs.some((l) => l.type === 'product_drafted') && db10.cache.get(KEY) === 0, JSON.stringify(db10.logs.map((l) => l.type)));
+
+  // ⑪ variation_mismatch / not_found ⇒ skipped بسبب واضح
+  for (const st of ['variation_mismatch', 'not_found']) {
+    net = healthyNet(); net.wpStatus = (b) => statusOk(b, { status: st }); const d = makeDB();
+    await post(prod(ZERO), { db: d, headers: T(1) });
+    check(`⑪${st} ⇒ product_draft_skipped بـ reason=${st}`, d.logs.find((l) => l.type === 'product_draft_skipped')?.extra?.reason === st, JSON.stringify(d.logs.map((l) => l.type)));
+  }
+
+  // ⑫ save_failed ⇒ wp_update_failed + الحجز اتفكّ
+  net = healthyNet(); net.wpStatus = (b) => statusOk(b, { status: 'save_failed', message: 'boom' }); const db12 = makeDB();
+  await post(prod(ZERO), { db: db12, headers: T(1) });
+  check('⑫save_failed ⇒ wp_update_failed + حجز المنتج اترجّع', db12.logs.some((l) => l.type === 'wp_update_failed' && l.extra?.kind === 'draft') && db12.state.get(KEY)?.last_triggered_at === '', JSON.stringify([db12.logs.map((l) => l.type), [...db12.state]]));
+
+  // ⑬ 429 على نداء المسودة ⇒ طابور (صف product:<id>) والحجز بيفضل
+  net = healthyNet(); net.wpStatus = () => new Response('', { status: 429 }); const db13 = makeDB();
+  await post(prod(ZERO), { db: db13, headers: T(1) });
+  const q13 = db13.retry.get(KEY);
+  check('⑬429 على المسودة ⇒ صف طابور product:<id> بـ kind=draft', !!q13 && q13.variation_id === '14000' && JSON.parse(q13.source).kind === 'draft' && JSON.parse(q13.source).variationIds.length === 2, JSON.stringify(q13));
+  check('⑬صف rate_limited (queued) والحجز فضل', db13.logs.some((l) => l.type === 'rate_limited' && l.extra?.queued && l.extra?.kind === 'draft') && db13.state.get(KEY)?.last_triggered_at === T(1)['X-Shopify-Triggered-At'], JSON.stringify(db13.logs.map((l) => l.type)));
+
+  // ⑭ Cron بيفرّغ المسودة بعد ما الموقع يرجع
+  net = healthyNet(); net.wpBatchCalls = 0; net.wpStatusCalls = 0;
+  ENV.DB = db13; pending = []; await worker.scheduled({ cron: '*/15 * * * *' }, ENV, ctx); await Promise.all(pending);
+  check('⑭Cron: نداء مسودة واحد والصف اتمسح والكاش ٠', net.wpStatusCalls === 1 && !db13.retry.has(KEY) && db13.cache.get(KEY) === 0 && !net.wpBatchCalls, JSON.stringify({ s: net.wpStatusCalls, q: db13.retry.size, b: net.wpBatchCalls }));
+  check('⑭Cron: صف product_drafted بـ origin=retry_queue', db13.logs.some((l) => l.type === 'product_drafted' && l.extra?.origin === 'retry_queue'), JSON.stringify(db13.logs.map((l) => [l.type, l.extra?.origin])));
+
+  // ⑮ Cron: stock_not_zero ⇒ الصف يفضل (مقاس لسه مستني الإعادة)، من غير صف سجل جديد
+  net = healthyNet(); net.wpStatus = () => new Response('', { status: 429 }); const db15 = makeDB();
+  await post(prod(ZERO), { db: db15, headers: T(1) });
+  net = healthyNet(); net.wpStatus = (b) => statusOk(b, { status: 'stock_not_zero' }); const n15 = db15.logs.length;
+  ENV.DB = db15; pending = []; await worker.scheduled({ cron: '*/15 * * * *' }, ENV, ctx); await Promise.all(pending);
+  check('⑮Cron + stock_not_zero: الصف فضل attempts=1 ومفيش سجل جديد', db15.retry.get(KEY)?.attempts === 1 && db15.logs.length === n15, JSON.stringify({ a: db15.retry.get(KEY)?.attempts, n: db15.logs.length - n15 }));
+
+  // ⑯ Cron: حدث أحدث للمنتج اتعالج بعد الصف ⇒ الصف قديم ويتشال بلا مسودة
+  net = healthyNet(); net.wpStatus = () => new Response('', { status: 429 }); const db16 = makeDB();
+  await post(prod(ZERO), { db: db16, headers: T(1) });
+  db16.state.get(KEY).last_triggered_at = '2026-12-08T12:00:00.000001Z';   // حدث أحدث اتحجز بعده
+  net = healthyNet();
+  ENV.DB = db16; pending = []; await worker.scheduled({ cron: '*/15 * * * *' }, ENV, ctx); await Promise.all(pending);
+  check('⑯Cron + حدث أحدث: stale_event_skipped والصف اتشال ومفيش نداء مسودة', db16.logs.some((l) => l.type === 'stale_event_skipped') && !db16.retry.has(KEY) && !net.wpStatusCalls, JSON.stringify(db16.logs.map((l) => l.type)));
+
+  // ⑰ نداء المخزون نفسه اترفض (429) ⇒ المسودة تدخل الطابور من غير نداء تاني على موقع بيرفض
+  net = healthyNet(); net.wpBatch = () => new Response('', { status: 429 }); const db17 = makeDB();
+  await post(prod(ZERO), { db: db17, headers: T(1) });
+  check('⑰المخزون 429 ⇒ ولا نداء مسودة + المسودة في الطابور', !net.wpStatusCalls && db17.retry.has(KEY) && db17.retry.has('3101'), JSON.stringify([...db17.retry.keys()]));
+
+  // ⑱ حدث أقدم (stale) على كل المقاسات ⇒ مفيش مسودة
+  net = healthyNet(); const db18 = makeDB();
+  await post(prod([V(31, 3101, 'Z / 40', 3, 4001), V(32, 3102, 'Z / 41', 0, 4002)]), { db: db18, headers: T(5) });
+  await post(prod(ZERO), { db: db18, headers: T(2) });   // أقدم
+  check('⑱حدث أقدم إجماليه ٠ بعد حدث أحدث فيه مخزون ⇒ مفيش مسودة', !net.wpStatusCalls, String(net.wpStatusCalls));
+
+  // ⑲ get_retry_queue بيفرّق المقاس عن المسودة
+  const w = (await import('./index.js')).default;
+  const rq = await (await w.fetch(new Request('https://w/?action=get_retry_queue', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: db17 }, ctx)).json();
+  check('⑲get_retry_queue: rows[].kind = draft/stock', rq.rows.some((r) => r.kind === 'draft') && rq.rows.some((r) => r.kind === 'stock'), JSON.stringify(rq.rows.map((r) => r.kind)));
+
+  // ⑳ rest_no_route على product-status ⇒ رسالة بتسمّي السنيپت (والمخزون اتزامن عادي)
+  net = healthyNet(); net.wpStatus = () => new Response(JSON.stringify({ code: 'rest_no_route' }), { status: 404 }); const db20 = makeDB();
+  await post(prod(ZERO), { db: db20, headers: T(1) });
+  check('⑳السنيپت مش ملصوق ⇒ unexpected_error بيسمّي product-status-snippet + المخزون اتزامن', db20.logs.some((l) => l.type === 'unexpected_error' && /product-status-snippet/.test(l.notes)) && db20.logs.some((l) => l.type === 'synced'), JSON.stringify(db20.logs.map((l) => [l.type, l.notes?.slice(0, 40)])));
+
+  // diag: فحص endpoint المسودة
+  const wd = (await import('./index.js')).default;
+  net = healthyNet(); net.gql = () => new Response(JSON.stringify({ data: { currentAppInstallation: { accessScopes: [] }, locations: { nodes: [] } } }), { status: 200 });
+  const dg = await (await wd.fetch(new Request('https://w/?action=diag', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx)).json();
+  check('diag: endpoint المسودة عدّى على 400', dg.checks.find((c) => c.label === 'WooCommerce product-status endpoint')?.ok === true, JSON.stringify(dg.checks.find((c) => /product-status/.test(c.label))));
+  net.wpStatus = () => new Response('{"code":"rest_no_route"}', { status: 404 });
+  const dg2 = await (await wd.fetch(new Request('https://w/?action=diag', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx)).json();
+  check('diag: 404 ⇒ ❌ بيقول السنيپت لسه ما اتلصقش', dg2.checks.find((c) => /product-status/.test(c.label))?.ok === false);
 }
 
 // ══════════════════════════════════════════════════════

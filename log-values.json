@@ -1,6 +1,6 @@
 {
   "tool": "wp_stock_sync",
-  "since": "index.js v3.2.0",
+  "since": "index.js v3.2.0 (v3.7.0: product_drafted · product_draft_skipped)",
   "logAnchors": [
     "log"
   ],
@@ -18,7 +18,7 @@
     "empty_payload_bug": {
       "result": "rejected",
       "stage": "lookup",
-      "desc": "Payload فاضي أو available غير صالحة من Shopify (بج API 2026-01)"
+      "desc": "Payload فاضي/من غير variants[] أو كمية مقاس (inventory_quantity) غير صالحة من Shopify"
     },
     "gtin_mismatch": {
       "result": "rejected",
@@ -107,6 +107,16 @@
       "result": "success",
       "stage": "write",
       "desc": "مسح صفوف محددة من سجل العمليات (من الواجهة) — صف تدقيق واحد لكل عملية: العدد والموظف"
+    },
+    "product_drafted": {
+      "result": "success",
+      "stage": "write",
+      "desc": "v3.7.0 — كل مقاسات المنتج ٠ على شوبيفاي ⇒ المنتج اتحوّل لمسودة على WooCommerce (الموقع بس)"
+    },
+    "product_draft_skipped": {
+      "result": "rejected",
+      "stage": "write",
+      "desc": "v3.7.0 — المسودة اتأجّلت/اترفضت من السيرفر: stock_not_zero (مقاس على الموقع لسه فيه مخزون) · variation_mismatch · not_found — المنتج فضل منشور (extra.reason)"
     }
   }
 }
