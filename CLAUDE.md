@@ -544,13 +544,15 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 | woocommerce-sync-helper | v2.2.0 |
 | shopify-graphql-helper | v3.2.0 |
 | shopify-webhook-helper | v1.0.0 |
-| ecommoda-html-builder | v9.1.1 |
+| ecommoda-html-builder | v10.7.0 |
 
 > `ecommoda-constants` v6.0.1: الرقم من بصمة `Stylebox-Price-Sync` (19-11-2026) — ماتقرتش المهارة نفسها في جلسة 21-11، والمفردات (§12) المستخدمة هنا هي نفس اللي في الأسعار.
 > `shopify-webhook-helper` v1.0.0: ماتلمسش مسار الويبهوك في الجولة دي (غير إضافة `result`/`stage` على الصفوف) — الرقم مش متراجع.
 
 آخر مطابقة: 08-12-2026 · `index.js` v3.8.0 · `index.html` v2.8.0
 آخر مطابقة (worker-builder بس): 28-12-2026 · `index.js` v3.9.0 — باقي الصفوف ماتراجعتش في الجولة دي
+آخر مطابقة (html-builder بس): 28-12-2026 · `index.html` v2.9.0 — صفر تغيير Worker · صفر `min`
+محرّك الجدول: `EcoTable` v1.0.0 (28-12-2026 · `index.html` v2.9.0) — تاب السجل `logTable` وضع server بنفس باراميترات `get_logs*` (`types` · `search` · `dateFrom/dateTo` · `sortBy` = مفاتيح `LOG_SORT_COLUMNS`). التحديد للصفحة المعروضة وبيتصفّر مع أي تحميل (زي قبل)، و`delete_logs` بنفس الجسم `{employee, mode:'ids', ids}`. عرض الأعمدة القديم في الـ DOM اتشال (المحرّك بيحفظه بمفتاحه). `check-html.mjs` بقى يعرف `EcoTable` كـ global.
 
 🔴 معلّقة:
 - ✅ **سنيپت `variation-stocks` اتلصق وشغّال** (🩺 فحص النظام 30-11-2026: `WooCommerce batch endpoint ✅ — 400 على items فاضية`). ⚠️ **ومن v3.3.0 الويبهوك نفسه بيعتمد عليه** — لو اتشال من الموقع كل حدث بيفشل `unexpected_error` (برسالة بتسمّي الـ endpoint).
@@ -559,6 +561,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 - ⚠️ **تكلفة استعلام الشاملة على شوبيفاي مقدّرة مش مقيسة** (~٥ نقط/variant ⇒ ~٢٥٠ للصفحة، أقل من ٧٠٠). أول تشغيل بيرجّع `queryCost` و`throttleStatus` في الرد — لو `actualQueryCost` طلع أعلى بكتير، `BULK_SYNC_PAGE_SIZE = floor(700 ÷ التكلفة للـ variant)` (والاستعلام نفسه اتجرّب على Shopify MCP/`2026-10` وصالح).
 - ⚠️ **اختبار حي بعد النشر (v3.2.0):** 🩺 فحص النظام ← `WooCommerce batch endpoint ✅` ← شاملة صفحة واحدة ← صف `synced` + مطابقة الكمية على الموقع ← الكاملة. وارجع للاستعلام فوق. ماتشغّلش شاملة الأسعار والاستوك في نفس الوقت (نافذة 429 مشتركة).
 - 🟡 **الاستوك السالب** يتبعت زي ما هو (ويبهوك وشاملة) — لو عايزه يتقفل عند صفر، قرار منتج.
+- ✅ **اتقفل 28-12-2026:** شاشة السجل على `EcoTable` (بلوكي `ECO-TABLE:css/js` في `index.html` — ⛔ ممنوع تعديلهم هنا، التحديث بـ `sync.mjs` من المهارة). قبل/بعد اتقارن على Worker وهمي (jsdom — مفيش Chromium في الجلسة)، والقديم تحت تاريخ.
 - ✅ **اتقفل 07-12-2026:** شاشة السجل بالمعيار الجديد (فلاتر رأس العمود + قايمة `position:fixed` + chips + رؤوس ثابتة + سحب العرض) — الواجهة v2.4.0. اتجرّبت بـ Playwright (فتح/اختيار متعدد/Enter/Esc/سحب/ترتيب/مسح). ⚠️ لسه: فلتر الأرقام/الوقت وتوكنز البحث (§4–§5) مش مطبّقة — البحث نص واحد زي الـ Worker.
 - 🟡 **Build watch paths** (chip لـ`index.js` وchip منفصل لـ`wrangler.toml`) — إعداد في داشبورد Cloudflare مش في الريبو، ماتأكدش منه من الجلسة دي.
 - ✅ **اتقفل 18-11-2026:** «عشر قيم `type` غير مسجّلة في `ecommoda-constants` §7» — البند ده كان قبل `constants` v3.0.0؛ السجل بقى `log-values.json` جنب الكود و`node check-log-values.mjs` بيرجّع exit 0 على كل القيم.
