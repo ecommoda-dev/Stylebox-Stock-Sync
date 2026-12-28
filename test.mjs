@@ -564,6 +564,8 @@ suite('١٦. مواءمة 18-11-2026 — API 2026-10 · THROTTLED · ترتيب 
   check('diag: مصفوفة checks فيها OAuth + actualQueryCost + read_all_orders',
     Array.isArray(dj.checks) && ['Shopify OAuth', 'actualQueryCost', 'read_all_orders'].every(l => dj.checks.some(c => c.label === l)), dump.slice(0, 200));
   check('diag: ولا قيمة سر في الرد', !['worker-secret', 'app-secret', 'client-id', 'wp-secret', 'store-secret'].some(v => dump.includes(v)));
+  check('diag: فيه سطري التطبيق والإصدار الفعلي (worker-builder v4.6.0 — v3.9.0)',
+    ['تطبيق شوبيفاي (Custom App)', 'شوبيفاي API version'].every(l => dj.checks.some(c => c.label === l)), dump.slice(0, 200));
 
   // ⑤ الترتيب على السيرفر: قائمة بيضاء + كاسر تعادل + قيمة غريبة بترجع للافتراضي
   const sqls = [];
@@ -575,6 +577,12 @@ suite('١٦. مواءمة 18-11-2026 — API 2026-10 · THROTTLED · ترتيب 
   check('قيمة sortBy غريبة ⇒ الافتراضي (مفيش حقن)', sqls.some(q => /ORDER BY timestamp (ASC|DESC) LIMIT/.test(q)) && !sqls.some(q => /DROP/.test(q)), sqls.join(' | '));
   sqls.length = 0; await get('&limit=abc&offset=zzz');
   check('limit/offset غير رقمي ⇒ مش NaN', sqls.length > 0);
+  // v3.9.0 — clamp: limit سالب كان بيوصل لـ SQL كـ `LIMIT -5` (= من غير سقف في SQLite)
+  const binds = [];
+  const bindDB = { prepare() { const a = { bind(...x) { binds.push(x); return a; }, async all() { return { results: [] }; } }; return a; } };
+  await w.fetch(new Request('https://w/?action=get_logs&limit=-5&offset=-3', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: bindDB }, ctx);
+  const lb = binds.at(-1) || [];
+  check('limit سالب ⇒ 1 · offset سالب ⇒ 0', lb.at(-2) === 1 && lb.at(-1) === 0, JSON.stringify(lb));
 }
 
 suite('١٧. المزامنة الشاملة (bulk_sync_all) — v3.2.0');
@@ -695,7 +703,7 @@ suite('١٧. المزامنة الشاملة (bulk_sync_all) — v3.2.0');
   check('diag: فيه فحص endpoint الدفعات وعدّى على 400', dj.checks.some(c => c.label === 'WooCommerce batch endpoint' && c.ok), JSON.stringify(dj.checks.filter(c => /batch/.test(c.label))));
   const cres = await worker.fetch(new Request('https://w/?action=get_config', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx);
   const cj = await cres.json();
-  check('get_config: version=3.8.1 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.8.1' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
+  check('get_config: version=3.9.0 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.9.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
 }
 
 suite('١٨. مسار الويبهوك v3.3.0 — نداء واحد + طابور إعادة لـ 429 + Cron');
