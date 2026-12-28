@@ -1,11 +1,13 @@
 // EcomModa — Stylebox Stock Sync (Worker)
-// skills: worker-builder v4.4.1 · html-builder v9.1.1 · constants v6.0.1 · woocommerce-sync-helper v2.2.0 · shopify-graphql-helper v3.2.0 · shopify-webhook-helper v1.0.0 — 21-11-2026
+// skills: worker-builder v4.6.1 · html-builder v9.1.1 · constants v6.0.1 · woocommerce-sync-helper v2.2.0 · shopify-graphql-helper v3.2.0 · shopify-webhook-helper v1.0.0 — 28-12-2026 (worker-builder بس اتراجع)
+// v3.9.0 (28-12-2026) — worker-builder v4.6.1: diag + سطري `تطبيق شوبيفاي (Custom App)` و`شوبيفاي API version` (من نفس API_VERSION)
+//   · get_logs: limit/offset بيتقصّوا [1..100] و≥0 (كان limit سالب بيعدّي لـ SQL). مسار /webhook (HMAC) والـ cron ما اتلمسوش.
 // ══════════════════════════════════════════════════════
 // ══════════════════════════════════════════════════════
 // §CONSTANTS
 // ══════════════════════════════════════════════════════
 const TOOL_NAME = 'wp_stock_sync';
-const TOOL_VERSION = '3.8.1';
+const TOOL_VERSION = '3.9.0';
 const LOG_EXPORT_MAX = 2000;   // سقف التصدير — بيرجع للواجهة كـ `cap` عشان
                                // تعرف إن الملف اتقص بدل ما تقول «تم ✓» على ناقص
 const API_VERSION = '2026-10';   // اتفحص على Shopify MCP 18-11-2026 — inventoryItem.variants سليم
@@ -561,6 +563,36 @@ async function shopifyGQL(env, query, variables = {}, { retryOn401 = true, throt
     _lastQueryCost = { requested: cost.requestedQueryCost ?? null, actual: cost.actualQueryCost ?? null };
   }
   return data.data;
+}
+
+// ─── §DIAG::shopifyApp — سطرين إلزاميين في `?action=diag` (worker-builder Step 5A ⑨ · v4.6.0) ───
+// ① أنهي Custom App الـ Worker واخد منه صلاحياته ② الإصدار المطلوب ↔ اللي شوبيفاي نفّذت بيه فعلًا.
+// منسوخة من `templates/worker-skeleton.js` كما هي — مستقلة بنداءها، ومابترميش: الفشل سطر أحمر لوحده.
+async function diagShopifyApp(env, token, apiVersion) {
+  const A = 'تطبيق شوبيفاي (Custom App)', V = 'شوبيفاي API version';
+  try {
+    const resp = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/${apiVersion}/graphql.json`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
+      body: JSON.stringify({ query: '{ currentAppInstallation { app { title apiKey } } }' }),
+    });
+    const served = resp.headers.get('X-Shopify-API-Version');
+    const version = {
+      ok: served === apiVersion, label: V,
+      detail: served
+        ? `المطلوب ${apiVersion} · الفعلي ${served}` + (served === apiVersion ? '' : ' — الأداة شغّالة على إصدار غير المكتوب في الكود')
+        : `المطلوب ${apiVersion} · شوبيفاي ما رجّعتش الهيدر X-Shopify-API-Version`,
+    };
+    const data = await resp.json().catch(() => null);
+    const app = data?.data?.currentAppInstallation?.app;
+    const why = data?.errors?.map?.(e => e.message).join(' | ') || `HTTP ${resp.status}`;
+    return [
+      { ok: !!app?.title, label: A, detail: app?.title ? `${app.title} · Client ID ${app.apiKey}` : `تعذّر — ${why}` },
+      version,
+    ];
+  } catch (e) {
+    return [{ ok: false, label: A, detail: e.message }, { ok: false, label: V, detail: `المطلوب ${apiVersion} · ${e.message}` }];
+  }
 }
 
 // ℹ️ v3.7.0: `lookupVariantByInventoryItem` (نداء GraphQL لكل حدث) اتشالت — payload `products/update`
@@ -1261,6 +1293,9 @@ export default {
             scopes.length ? scopes.join(', ') : '(فاضية — الأداة محتاجة read_inventory و read_products)');
           // ℹ️ read_all_orders: الأداة دي مابتقراش أوردرات (inventory_levels فقط) — معلومة مش شرط (§3.2)
           add(true, 'read_all_orders', scopes.includes('read_all_orders') ? 'ممنوحة' : 'غير ممنوحة — مش مطلوبة للأداة دي (مخزون بس)');
+          // v3.9.0 (worker-builder ⑨ · v4.6.0) — اسم الـ Custom App + الإصدار المطلوب ↔ الفعلي. التوكن من الكاش
+          // (shopifyGQL فوق لسه جايبه). الدالة مابترميش — الفشل سطر ❌ لوحده.
+          checks.push(...await diagShopifyApp(env, await getAccessToken(env), API_VERSION));
           if (_lastThrottle) add(true, 'throttleStatus',
             `متاح ${_lastThrottle.currentlyAvailable} من ${_lastThrottle.maximumAvailable} · استرجاع ${_lastThrottle.restoreRate}/ث`);
           if (_lastQueryCost) add(true, 'actualQueryCost',
@@ -1374,8 +1409,11 @@ export default {
         const entries = await getLogs(env.DB, {
           ...logParamsFrom(url, TOOL_NAME),
           // 🔴 parseInt('abc') → NaN بيوصل لـ D1 كـ bind ويرجّع خطأ غامض — الحراسة إلزامية
-          limit:  Number.isFinite(parseInt(url.searchParams.get('limit'), 10))  ? parseInt(url.searchParams.get('limit'), 10)  : 100,
-          offset: Number.isFinite(parseInt(url.searchParams.get('offset'), 10)) ? parseInt(url.searchParams.get('offset'), 10) : 0,
+          // v3.9.0 — + clamp (shared-functions.md): limit سالب كان بيوصل SQL كـ `LIMIT -5` = من غير سقف.
+          limit:  Number.isFinite(parseInt(url.searchParams.get('limit'), 10))
+            ? Math.min(Math.max(parseInt(url.searchParams.get('limit'), 10), 1), 100) : 100,
+          offset: Number.isFinite(parseInt(url.searchParams.get('offset'), 10))
+            ? Math.max(parseInt(url.searchParams.get('offset'), 10), 0) : 0,
           sortBy:  url.searchParams.get('sortBy'),
           sortDir: url.searchParams.get('sortDir'),
         });

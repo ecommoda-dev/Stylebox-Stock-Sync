@@ -2,14 +2,14 @@
 
 # مزامنة المخزون Shopify → WooCommerce (`Stylebox-Stock-Sync`)
 
-![version](https://img.shields.io/badge/version-v3.8.1-blue)
+![version](https://img.shields.io/badge/version-v3.9.0-blue)
 
 **بتعمل إيه:** مستقبِل ويبهوك `products/update` من Shopify (من v3.7.0 — قبلها `inventory_levels/update`) — بيعمل
 Triple-Check (SKU + GTIN + WordPress Variation Id) وبيحدّث استوك الـ variation
 على `stylebox.online`. والواجهة (تابين): **«📦 مزامنة المخزون»** — شريط الحالة + **مزامنة شاملة يدوية**
 (`bulk_sync_all`، **جديد v3.2.0**) — و**«📜 سجل العمليات»** (+ زرار **🚨 مسح السجلات** — v3.6.0).
 **مين بيستخدمها:** مخزن · إدارة (السجل + المزامنة الشاملة)
-**الإصدار:** Worker `v3.8.1` (`?action=get_config`) · الواجهة `v2.8.0` (شريحة النسخة في الهيدر)
+**الإصدار:** Worker `v3.9.0` (`?action=get_config`) · الواجهة `v2.8.0` (شريحة النسخة في الهيدر)
 
 > 🔴 **العقد اتغيّر 21-11-2026:** الواجهة كانت «قراءة فقط» ومكتوب كده في نافذة «عن الأداة». من v2.2.0
 > فيها **زرار كتابة واحد** (المزامنة الشاملة) بطلب صريح من أحمد — اتوثّق هنا وفي «عن الأداة» **قبل** النشر.
@@ -65,11 +65,11 @@ node check-html.mjs  ← الواجهة: بنية الـ CSS والربط في �
 | `POST /webhook` | استقبال `products/update` من Shopify (v3.7.0) | **قبل** بوابة `WORKER_SECRET` — HMAC بس |
 | `?action=get_config` | إصدار الكود المنشور + وجود الأسرار (بالوجود بس) + `bulk.pageSize/wpBatchSize` + `retryQueue` — الاسم القديم `version` لسه شغّال | `Bearer WORKER_SECRET` |
 | `?action=bulk_sync_all` | **(v3.2.0)** صفحة واحدة (٥٠ variant) من المزامنة الشاملة — `cursor` للصفحة الجاية + `employee` للتسجيل. الرد: `ok` · `scanned` · `linked` · `results` (٥ مفردات) · `deferred` · `rateLimited` · `retryAfterSec` · `throttleStatus` · `queryCost` · `hasMore` · `nextCursor` · `done`. لو `rateLimited:true` فـ`nextCursor` = **نفس cursor الصفحة** | `Bearer WORKER_SECRET` |
-| `?action=diag` | فحص ذاتي **بدون كتابة**: الأسرار (أسماء وأطوال) · `LOCATION_ID` · D1 · شوبيفاي OAuth والصلاحيات و`throttleStatus` · **endpoint الدفعات** (`POST variation-stocks` بـ`items:[]` — **400 = شغّال**، `404` = السنيپت لسه ما اتلصقش ⇒ الويبهوك والشاملة الاتنين واقفين) · **طابور الإعادة** (كام حدث مستني). endpoint ووردبريس القديم (`variation-stock/{id}`) اتشال من الفحص — الـ Worker مابقاش بيناديه | `Bearer WORKER_SECRET` |
+| `?action=diag` | فحص ذاتي **بدون كتابة**: الأسرار (أسماء وأطوال) · `LOCATION_ID` · D1 · شوبيفاي OAuth والصلاحيات و`throttleStatus` · **endpoint الدفعات** (`POST variation-stocks` بـ`items:[]` — **400 = شغّال**، `404` = السنيپت لسه ما اتلصقش ⇒ الويبهوك والشاملة الاتنين واقفين) · **طابور الإعادة** (كام حدث مستني) · **(v3.9.0)** `تطبيق شوبيفاي (Custom App)` و`شوبيفاي API version` (المطلوب `API_VERSION` ↔ الفعلي من هيدر `X-Shopify-API-Version`). endpoint ووردبريس القديم (`variation-stock/{id}`) اتشال من الفحص — الـ Worker مابقاش بيناديه | `Bearer WORKER_SECRET` |
 | `POST ?action=delete_logs` | **(v3.6.0)** مسح الصفوف المحددة: `{employee, mode:'ids', ids[]}` ← `ok` · `deleted` · `logged`. 400 لأي `mode` غير `ids` | `Bearer WORKER_SECRET` |
 | `?action=get_stats` | شريط الحالة: آخر مزامنة ناجحة · آخر تسليمة ويبهوك · تجميع آخر ٢٤ ساعة | `Bearer WORKER_SECRET` |
 | `check_employee` · `register_pin` · `verify_employee` · `log_logout` · `get_employees` | تسجيل الدخول الموحّد | `Bearer WORKER_SECRET` |
-| `get_logs` · `get_logs_count` · `get_logs_export` | سجل العمليات + التصدير — فلاتر على السيرفر (`types` CSV · `search` · `dateFrom`/`dateTo`)، والتصدير بيرجّع `cap`/`total`/`truncated` | `Bearer WORKER_SECRET` |
+| `get_logs` · `get_logs_count` · `get_logs_export` | سجل العمليات + التصدير — فلاتر على السيرفر (`types` CSV · `search` · `dateFrom`/`dateTo`)، والتصدير بيرجّع `cap`/`total`/`truncated`. `get_logs`: `sortBy`/`sortDir` بقائمة بيضاء (قيمة غريبة ⇒ `timestamp DESC`) · `limit` ١–١٠٠ (افتراضي ١٠٠) · `offset` ≥ ٠ — من v3.9.0 القيم السالبة بتتقصّ بدل ما توصل SQL | `Bearer WORKER_SECRET` |
 
 > فرع `?action=shopify_webhook` **اتشال** (10-09-2026). كان معلَّم TEMPORARY
 > من قبل النقل؛ الاشتراك الوحيد اللي كان موجود على الداشبورد كان بيضرب
@@ -539,7 +539,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
-| ecommoda-worker-builder | v4.4.1 |
+| ecommoda-worker-builder | v4.6.1 |
 | ecommoda-constants | v6.0.1 |
 | woocommerce-sync-helper | v2.2.0 |
 | shopify-graphql-helper | v3.2.0 |
@@ -550,6 +550,7 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 > `shopify-webhook-helper` v1.0.0: ماتلمسش مسار الويبهوك في الجولة دي (غير إضافة `result`/`stage` على الصفوف) — الرقم مش متراجع.
 
 آخر مطابقة: 08-12-2026 · `index.js` v3.8.0 · `index.html` v2.8.0
+آخر مطابقة (worker-builder بس): 28-12-2026 · `index.js` v3.9.0 — باقي الصفوف ماتراجعتش في الجولة دي
 
 🔴 معلّقة:
 - ✅ **سنيپت `variation-stocks` اتلصق وشغّال** (🩺 فحص النظام 30-11-2026: `WooCommerce batch endpoint ✅ — 400 على items فاضية`). ⚠️ **ومن v3.3.0 الويبهوك نفسه بيعتمد عليه** — لو اتشال من الموقع كل حدث بيفشل `unexpected_error` (برسالة بتسمّي الـ endpoint).
@@ -637,6 +638,6 @@ index.html نفس الـ blob SHA بتاع Index.html القديم في commit e
 - **إعادة تسمية الـ Worker** مؤجَّلة بقرار المشروع (§1 قرار ٦).
 
 
-آخر تحديث: 08-12-2026 — v3.8.0: نشر المنتج تاني لما المخزون يرجع (ويبهوك + شاملة + طابور) + `REPUBLISH_ON_RESTOCK`. · 08-12-2026 — v3.7.1: المسودة في المزامنة الشاملة (إجمالي المنتج من `totalInventory`). · 08-12-2026 — v3.7.0: الويبهوك `products/update` + كاش آخر كمية + مسودة المنتج لو كل مقاساته ٠ + `product-status` على ووردبريس + الواجهة v2.6.0. · 07-12-2026 — v3.6.0: زرار 🚨 مسح السجلات + `delete_logs` + الاسم «مزامنة المخزون». · 07-12-2026 — v3.5.0: Cron ١٥ دقيقة + خنق `not_linked_yet` ٢٤ س + شيل السر القديم + كارت الطابور في الواجهة v2.3.0. · 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
+آخر تحديث: 28-12-2026 — v3.9.0: مطابقة `ecommoda-worker-builder` v4.6.1 — `diag` + سطري التطبيق والإصدار الفعلي · clamp لـ `limit`/`offset` في `get_logs` (السالب كان بيعدّي لـ SQL) · مسار `/webhook` (HMAC) والـ cron ما اتلمسوش. · 08-12-2026 — v3.8.0: نشر المنتج تاني لما المخزون يرجع (ويبهوك + شاملة + طابور) + `REPUBLISH_ON_RESTOCK`. · 08-12-2026 — v3.7.1: المسودة في المزامنة الشاملة (إجمالي المنتج من `totalInventory`). · 08-12-2026 — v3.7.0: الويبهوك `products/update` + كاش آخر كمية + مسودة المنتج لو كل مقاساته ٠ + `product-status` على ووردبريس + الواجهة v2.6.0. · 07-12-2026 — v3.6.0: زرار 🚨 مسح السجلات + `delete_logs` + الاسم «مزامنة المخزون». · 07-12-2026 — v3.5.0: Cron ١٥ دقيقة + خنق `not_linked_yet` ٢٤ س + شيل السر القديم + كارت الطابور في الواجهة v2.3.0. · 02-12-2026 — v3.4.0: أعطال الموقع العابرة (52x/5xx/شبكة) بتدخل طابور الإعادة بدل ما تضيع (حادث 525) + نوع سجل `wp_unavailable_queued`. · 30-11-2026 — v3.3.0: الويبهوك بنداء دفعات واحد + طابور إعادة لـ 429 + Cron كل ساعة · الواجهة v2.2.1: نافذة الإعدادات بتتمرّر (فحص النظام)
 
 </div>
