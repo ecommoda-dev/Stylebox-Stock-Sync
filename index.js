@@ -5,7 +5,7 @@
 // §CONSTANTS
 // ══════════════════════════════════════════════════════
 const TOOL_NAME = 'wp_stock_sync';
-const TOOL_VERSION = '3.8.0';
+const TOOL_VERSION = '3.8.1';
 const LOG_EXPORT_MAX = 2000;   // سقف التصدير — بيرجع للواجهة كـ `cap` عشان
                                // تعرف إن الملف اتقص بدل ما تقول «تم ✓» على ناقص
 const API_VERSION = '2026-10';   // اتفحص على Shopify MCP 18-11-2026 — inventoryItem.variants سليم
@@ -83,6 +83,8 @@ const LOG_REGISTRY = {
     'variant_not_found', 'wp_update_failed', 'wp_variation_not_found',
     'rate_limited', 'no_stock_change_skipped', 'quantity_unavailable', 'wp_unavailable_queued',
     'logs_deleted', 'product_drafted', 'product_draft_skipped',
+    // v3.8.1: كانوا في log-values.json من v3.8.0 بس ناقصين هنا ⇒ 62 صف اتعلّموا _unregistered + تنبيه مفتوح في log_value_alerts
+    'product_republished', 'product_republish_skipped',
   ]),
 };
 
