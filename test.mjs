@@ -695,7 +695,7 @@ suite('١٧. المزامنة الشاملة (bulk_sync_all) — v3.2.0');
   check('diag: فيه فحص endpoint الدفعات وعدّى على 400', dj.checks.some(c => c.label === 'WooCommerce batch endpoint' && c.ok), JSON.stringify(dj.checks.filter(c => /batch/.test(c.label))));
   const cres = await worker.fetch(new Request('https://w/?action=get_config', { headers: { Authorization: 'Bearer worker-secret' } }), { ...ENV, DB: makeDB() }, ctx);
   const cj = await cres.json();
-  check('get_config: version=3.8.0 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.8.0' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
+  check('get_config: version=3.8.1 + حجم الصفحة والدفعة + طابور الإعادة (كل ١٥ دقيقة)', cj.version === '3.8.1' && cj.bulk?.pageSize === 50 && cj.bulk?.wpBatchSize === 20 && cj.retryQueue?.cron === '15min' && cj.env?.secretsPresent?.SHOPIFY_WEBHOOK_SECRET === undefined, JSON.stringify(cj));
 }
 
 suite('١٨. مسار الويبهوك v3.3.0 — نداء واحد + طابور إعادة لـ 429 + Cron');

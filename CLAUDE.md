@@ -2,14 +2,14 @@
 
 # مزامنة المخزون Shopify → WooCommerce (`Stylebox-Stock-Sync`)
 
-![version](https://img.shields.io/badge/version-v3.8.0-blue)
+![version](https://img.shields.io/badge/version-v3.8.1-blue)
 
 **بتعمل إيه:** مستقبِل ويبهوك `products/update` من Shopify (من v3.7.0 — قبلها `inventory_levels/update`) — بيعمل
 Triple-Check (SKU + GTIN + WordPress Variation Id) وبيحدّث استوك الـ variation
 على `stylebox.online`. والواجهة (تابين): **«📦 مزامنة المخزون»** — شريط الحالة + **مزامنة شاملة يدوية**
 (`bulk_sync_all`، **جديد v3.2.0**) — و**«📜 سجل العمليات»** (+ زرار **🚨 مسح السجلات** — v3.6.0).
 **مين بيستخدمها:** مخزن · إدارة (السجل + المزامنة الشاملة)
-**الإصدار:** Worker `v3.8.0` (`?action=get_config`) · الواجهة `v2.8.0` (شريحة النسخة في الهيدر)
+**الإصدار:** Worker `v3.8.1` (`?action=get_config`) · الواجهة `v2.8.0` (شريحة النسخة في الهيدر)
 
 > 🔴 **العقد اتغيّر 21-11-2026:** الواجهة كانت «قراءة فقط» ومكتوب كده في نافذة «عن الأداة». من v2.2.0
 > فيها **زرار كتابة واحد** (المزامنة الشاملة) بطلب صريح من أحمد — اتوثّق هنا وفي «عن الأداة» **قبل** النشر.
